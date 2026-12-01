@@ -1,0 +1,12 @@
+<div>
+    <form u-on:submit.prevent="add">
+        <input u-model="draft"> <button>Add</button>
+    </form>
+    {% if error("draft") %}<p class="error">{{ error("draft") }}</p>{% endif %}
+    <ul>
+    {% for todo in todos %}
+        <li u-key="{{ loop.index0 }}">{{ todo }} <button u-on:click="remove({{ loop.index0 }})">×</button></li>
+    {% endfor %}
+    </ul>
+    <p>Last from {{ added_by }}</p>
+</div>

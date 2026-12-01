@@ -1,0 +1,3 @@
+<div>
+    {% for member in members %}{{ component("components.profile", {"name": member, "nickname": member ~ "!"}, key=loop.index) }}{% endfor %}
+</div>

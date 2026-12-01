@@ -1,0 +1,24 @@
+<section>
+    <form u-on:submit.prevent="add">
+        <input u-model="form.title" placeholder="What needs doing?" autofocus>
+        <button>Add</button>
+        <span u-loading="add">Saving…</span>
+    </form>
+    {% if error("form.title") %}<p class="error">{{ error("form.title") }}</p>{% endif %}
+
+    <p>
+        <input u-model.live="search" placeholder="Filter">
+        <label><input type="checkbox" u-model.live="show_done"> Show done</label>
+    </p>
+
+    <ul>
+    {% for todo in todos if (show_done or not todo.done) and search|lower in todo.title|lower %}
+        {{ component("components.todo_item", todo, key=todo.id) }}
+    {% else %}
+        <li>Nothing here.</li>
+    {% endfor %}
+    </ul>
+    <p>{{ todos|rejectattr("done")|list|length }} left</p>
+    <p><button u-on:click="start_over" u-confirm="Remove every to-do?">Start over</button></p>
+    <p u-poll.3s="tick"><small>Polled {{ polls }} times</small></p>
+</section>

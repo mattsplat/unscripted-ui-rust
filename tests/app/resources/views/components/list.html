@@ -1,0 +1,6 @@
+<section>
+    <h2>{{ title }} ({{ renames }} renames)</h2>
+    {% for item in items %}
+        {{ component("components.item", {"name": item}, key=item) }}
+    {% endfor %}
+</section>

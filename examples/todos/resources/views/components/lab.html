@@ -1,0 +1,53 @@
+<section>
+    <h1>Lab</h1>
+
+    <div class="panel" id="greeting" u-init="greet">{{ greeting or "…" }}</div>
+
+    <div class="panel" id="search">
+        <input u-model.live="q" placeholder="Search fruit (kept in the URL)">
+        <ul>{% for fruit in results %}<li>{{ fruit }}</li>{% endfor %}</ul>
+    </div>
+
+    <form class="panel" id="note" u-on:submit.prevent="save_note">
+        <input u-model="note" placeholder="Deferred field">
+        <span u-dirty="note">Unsaved…</span>
+        <button>Save (slow)</button>
+        <span u-loading.delay="save_note">Saving…</span>
+        <span>Saved: {{ saved_note }}</span>
+    </form>
+
+    <div class="panel" id="items">
+        <button u-on:click="add_item">Add item</button>
+        <ul>{% for item in items %}<li u-key="{{ item }}" u-transition>Item {{ item }} <button u-on:click="remove_item({{ item }})">×</button></li>{% endfor %}</ul>
+    </div>
+
+    <div class="panel" id="keys" u-on:keydown.escape.window="escaped">Escape pressed {{ escapes }} times.
+        <button u-on:click.once="once">Once only</button> clicked {{ onces }}
+        <button u-on:click="$set('count', 10)">Set count to 10</button> count: {{ count }}
+    </div>
+
+    <div class="panel" id="menu">
+        <button u-on:click="toggle_menu">Menu</button>
+        {% if menu_open %}<div class="menu" u-on:click.outside="toggle_menu">Click outside to close</div>{% endif %}
+    </div>
+
+    <div class="panel" id="stream">
+        <button u-on:click="ask">Ask</button>
+        <p u-stream="answer">{{ answer }}</p>
+    </div>
+
+    <div class="panel" id="upload">
+        <input type="file" u-model="photo">
+        <span u-loading="photo">Uploading…</span>
+        <button u-on:click="save_photo">Store it</button>
+        <span>Stored: {{ stored }}</span>
+    </div>
+
+    <div class="panel" id="children">
+        <button u-on:click="bump">Bump parent count</button>
+        {{ component("components.badge", {"count": count, "label": "badge"}, key="badge") }}
+        {{ component("components.stats", {}, key="stats", lazy=true, placeholder="Loading stats…") }}
+    </div>
+
+    <div class="panel" id="failing"><button u-on:click="explode">Fail on the server</button></div>
+</section>

@@ -1,0 +1,16 @@
+<li>
+    {% if editing %}
+        <form u-on:submit.prevent="rename">
+            <input u-model="draft" u-on:keydown.escape="cancel">
+            <button>Save</button>
+            {% if error("draft") %}<span class="error">{{ error("draft") }}</span>{% endif %}
+        </form>
+    {% else %}
+        <label class="{{ "done" if done }}">
+            <input type="checkbox" u-on:change="toggle" {{ "checked" if done }}>
+            {{ title }}
+        </label>
+        <button u-on:click="edit">Edit</button>
+        <button u-on:click="remove" u-confirm="Remove {{ title }}?">×</button>
+    {% endif %}
+</li>

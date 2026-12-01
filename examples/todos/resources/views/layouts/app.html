@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>{% block title %}Lab{% endblock %}</title>
+    <style>
+        body { font: 16px/1.5 system-ui, sans-serif; max-width: 32rem; margin: 3rem auto; padding: 0 1rem; }
+        .done { text-decoration: line-through; color: #888; }
+        .error { color: #c00; }
+        li button { margin-left: .5rem; }
+        nav { display: flex; gap: 1rem; margin-bottom: 1rem; }
+        .panel { border: 1px solid #ddd; border-radius: 6px; padding: .75rem; margin: .75rem 0; }
+        .menu { border: 1px solid #aaa; padding: .5rem; }
+    </style>
+    <script src="https://cdn.jsdelivr.net/npm/pusher-js@8.4.0/dist/web/pusher.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/laravel-echo@2.1.6/dist/echo.iife.js"></script>
+    <script>
+        // The IIFE build of Echo is a module: its class is `Echo.default`. The key is
+        // REVERB_APP_KEY from .env.example; a real app would read it from its config.
+        window.Echo = new Echo.default({
+            broadcaster: 'reverb',
+            key: 'todos-key',
+            wsHost: location.hostname,
+            wsPort: 6001,
+            forceTLS: false,
+            enabledTransports: ['ws'],
+        });
+    </script>
+    <script src="{{ vendor_asset("unscripted", "ui.js") }}" defer></script>
+</head>
+<body>
+    <nav>
+        <a href="/" u-navigate>Todos</a>
+        <a href="/lab" u-navigate>Lab</a>
+        <input u-persist="scratch" id="scratch" placeholder="I stay put across pages">
+    </nav>
+    <p u-offline>You're offline.</p>
+    {% block content %}{{ slot }}{% endblock %}
+</body>
+</html>
