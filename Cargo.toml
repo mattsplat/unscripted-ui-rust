@@ -4,9 +4,9 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
 description = "Livewire-style components for Laravel for Rust: a Rust struct and a Jinja template, re-rendered on the server."
-license = "MIT OR Apache-2.0"
+license = "MIT"
 repository = "https://github.com/mattsplat/unscripted-ui-rust"
-include = ["src/**", "resources/**", "Cargo.toml", "README.md", "LICENSE-*"]
+include = ["src/**", "resources/**", "Cargo.toml", "README.md", "LICENSE"]
 
 [workspace]
 members = ["macros"]

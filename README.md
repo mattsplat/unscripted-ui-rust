@@ -1,13 +1,35 @@
-# unscripted-ui (Rust)
+<div align="center">
 
-Livewire-style components for [Laravel for Rust](https://github.com/laravel/rust-framework). A
-component is a Rust struct and a Jinja template. The page renders it on the server. When someone
-clicks or types, `ui.js` sends the component's state and the action to `/unscripted/update`. The
-server runs the action, renders the template again, and the page morphs the element in place.
+# unscripted-ui
 
-This is the server-driven sibling of [unscripted/ui-server](https://github.com/mattsplat/unscripted-ui-server),
-which runs PHP components in the browser. It uses the same `u-*` attributes. Here every action is
-a request, as in Livewire.
+**Livewire-style components for [Laravel for Rust](https://github.com/laravel/rust-framework).**<br>
+A Rust struct and a Jinja template, rendered on the server and updated in place.
+
+[![License: MIT](https://img.shields.io/badge/license-MIT-e5533d.svg)](LICENSE)
+[![Rust 1.99+](https://img.shields.io/badge/rust-1.99%2B-1f2328.svg?logo=rust)](https://www.rust-lang.org)
+[![Laravel for Rust 0.1](https://img.shields.io/badge/laravel--rust-0.1-ff2d20.svg?logo=laravel&logoColor=white)](https://github.com/laravel/rust-framework)
+![Status: experimental](https://img.shields.io/badge/status-experimental-6b7280.svg)
+
+<img src="docs/images/two-tabs.gif" alt="Two browser tabs showing the same to-do list. Adding, ticking and renaming a to-do in one tab updates the other." width="760">
+
+<sub>The example app in two tabs: each change is an action on the server, and a broadcast updates the other tab.</sub>
+
+[Install](#install) · [Components](#components) · [Pages](#pages) · [Nested](#nested-components) ·
+[Events](#events) · [Streaming](#streaming) · [Uploads](#file-uploads) · [Navigation](#navigation) ·
+[Broadcasts](#broadcasts) · [Attributes](#attributes) · [Testing](#testing) · [How it works](#how-it-works)
+
+</div>
+
+---
+
+When someone clicks or types, `ui.js` sends the component's state and the action to the server.
+The server runs the action, renders the template again, and the page morphs the element in place,
+keeping focus and anything being typed. No JavaScript to write, no API to design.
+
+It's the server-driven sibling of [unscripted/ui-server](https://github.com/mattsplat/unscripted-ui-server),
+which runs PHP components in the browser, and it uses the same `u-*` attributes.
+
+## At a glance
 
 ```rust
 use laravel::validation::Validate;
@@ -18,7 +40,7 @@ use unscripted_ui::{Component, actions};
 #[component(view = "components.todos")]
 pub struct Todos {
     #[validate(required, max_length(40))]
-    pub draft: String,      // pub: u-model may set it
+    pub draft: String,      // pub: the browser may set it with u-model
     todos: Vec<String>,     // private: only actions change it
 }
 
@@ -50,11 +72,26 @@ impl Todos {
 </div>
 ```
 
-- [Install](#install) · [Components](#components) · [Pages](#pages) ·
-  [Nested components](#nested-components) · [Events](#events) · [Redirects](#redirects) ·
-  [Streaming](#streaming) · [File uploads](#file-uploads) · [Navigation](#navigation) ·
-  [Broadcasts](#broadcasts) · [Attributes](#attributes) · [Testing](#testing) ·
-  [Limits](#limits) · [How it works](#how-it-works)
+## What's in it
+
+<img src="docs/images/lab.png" alt="The example's lab page: a panel for each feature, labelled with its attribute." width="280" align="right">
+
+| | |
+|---|---|
+| **Components** | State in a struct, actions as `async fn`s, Laravel validation, `mount` and `updated` hooks |
+| **Pages** | Full-page components in a layout, with `#[url]` fields kept in the query string |
+| **Nesting** | Children that keep their state, `#[reactive]` props, `$parent`, lazy loading |
+| **Events** | `dispatch` between components, and from templates and your own JS |
+| **Realtime** | Broadcasts through Echo and Reverb with `#[on(...)]`, `to_others`, `u-poll` |
+| **Streaming** | `#[stream]` actions that send text as they run |
+| **Uploads** | `u-model` on a file input, an encrypted `Upload` to check and store |
+| **Navigation** | `u-navigate` links that swap the page without a reload, `u-persist` |
+| **Polish** | `u-loading`, `u-dirty`, `u-offline`, `u-transition`, `u-init`, `.outside`, `.window`, `.once` |
+| **Testing** | `testing::test::<C>()`, like `Livewire::test` |
+
+<sub>The example's `/lab` page tries each feature in its own panel.</sub>
+
+<br clear="right">
 
 ## Install
 
@@ -453,6 +490,20 @@ async fn adding_a_todo(app: Application) {
 
 ## How it works
 
+```mermaid
+sequenceDiagram
+    participant B as Browser (ui.js)
+    participant S as /unscripted/update
+    participant C as Your component
+    B->>S: snapshot + u-model changes + actions
+    S->>S: decrypt the snapshot, check the fields are pub
+    S->>C: updated hook, then each action
+    C-->>S: new state, errors, redirect, events
+    S->>S: render the template, encrypt a new snapshot
+    S-->>B: the element's HTML
+    B->>B: morph it in, keeping focus and typing
+```
+
 `render` serializes the struct, renders its template with the state as data, and adds attributes
 to the root element: `u-component`, `u-id`, `u-snapshot` and `u-data`, plus `u-listen` for `#[on]`
 actions and `u-url` for `#[url]` fields. The snapshot holds the state, the id and the children's
@@ -472,7 +523,7 @@ while the request was out, and the child components it already has.
 Routes: `POST /unscripted/update`, `POST /unscripted/mount` (lazy components and tests),
 `POST /unscripted/upload`, and `ui.js` at `/vendor/unscripted/ui.js`.
 
-## Developing
+## Run the example
 
 ```sh
 cargo test    # unit and HTTP tests
@@ -491,4 +542,4 @@ cargo run --example todos                   # http://127.0.0.1:8000
 
 ## License
 
-MIT OR Apache-2.0.
+[MIT](LICENSE) © Matt Coleman
