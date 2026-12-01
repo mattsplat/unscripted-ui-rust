@@ -74,24 +74,28 @@ impl Todos {
 
 ## What's in it
 
-<img src="docs/images/lab.png" alt="The example's lab page: a panel for each feature, labelled with its attribute." width="280" align="right">
+<table>
+<tr>
+<td valign="top">
 
-| | |
-|---|---|
-| **Components** | State in a struct, actions as `async fn`s, Laravel validation, `mount` and `updated` hooks |
-| **Pages** | Full-page components in a layout, with `#[url]` fields kept in the query string |
-| **Nesting** | Children that keep their state, `#[reactive]` props, `$parent`, lazy loading |
-| **Events** | `dispatch` between components, and from templates and your own JS |
-| **Realtime** | Broadcasts through Echo and Reverb with `#[on(...)]`, `to_others`, `u-poll` |
-| **Streaming** | `#[stream]` actions that send text as they run |
-| **Uploads** | `u-model` on a file input, an encrypted `Upload` to check and store |
-| **Navigation** | `u-navigate` links that swap the page without a reload, `u-persist` |
-| **Polish** | `u-loading`, `u-dirty`, `u-offline`, `u-transition`, `u-init`, `.outside`, `.window`, `.once` |
-| **Testing** | `testing::test::<C>()`, like `Livewire::test` |
+<p><b>Components</b><br>State in a struct, actions as <code>async fn</code>s, Laravel validation, <code>mount</code> and <code>updated</code> hooks</p>
+<p><b>Pages</b><br>Full-page components in a layout, with <code>#[url]</code> fields kept in the query string</p>
+<p><b>Nesting</b><br>Children that keep their state, <code>#[reactive]</code> props, <code>$parent</code>, lazy loading</p>
+<p><b>Events</b><br><code>dispatch</code> between components, and from templates and your own JS</p>
+<p><b>Realtime</b><br>Broadcasts through Echo and Reverb with <code>#[on(...)]</code>, <code>to_others</code>, <code>u-poll</code></p>
+<p><b>Streaming</b><br><code>#[stream]</code> actions that send text as they run</p>
+<p><b>Uploads</b><br><code>u-model</code> on a file input, and an encrypted <code>Upload</code> to check and store</p>
+<p><b>Navigation</b><br><code>u-navigate</code> links that swap the page without a reload, <code>u-persist</code></p>
+<p><b>Polish</b><br><code>u-loading</code>, <code>u-dirty</code>, <code>u-offline</code>, <code>u-transition</code>, <code>u-init</code>, <code>.outside</code>, <code>.window</code>, <code>.once</code></p>
+<p><b>Testing</b><br><code>testing::test::&lt;C&gt;()</code>, like <code>Livewire::test</code></p>
 
-<sub>The example's `/lab` page tries each feature in its own panel.</sub>
-
-<br clear="right">
+</td>
+<td valign="top" width="280">
+<img src="docs/images/lab.png" alt="The example's lab page: a panel for each feature, labelled with its attribute." width="260">
+<br><sub>The example's <code>/lab</code> page tries each feature in its own panel.</sub>
+</td>
+</tr>
+</table>
 
 ## Install
 
