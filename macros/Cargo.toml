@@ -2,7 +2,7 @@
 name = "unscripted-ui-macros"
 version = "0.1.0"
 edition = "2024"
-description = "Macros for unscripted-ui."
+description = "Macros for unscripted-ui: #[derive(Component)], #[actions] and #[server]."
 license = "MIT"
 
 [lib]

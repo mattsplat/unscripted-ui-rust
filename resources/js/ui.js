@@ -1,24 +1,20 @@
-// unscripted-ui: the browser side of server-rendered components for Laravel for Rust.
+// unscripted-ui: the page's side of components that run in the browser as WebAssembly.
 //
-// A component's root element carries `u-snapshot` (its state, encrypted by the server) and
-// `u-data` (the same state, readable, for u-model inputs). Events send the snapshot, the
-// u-model changes and the actions to call to /unscripted/update, and the element the server
-// renders back is morphed into the page.
+// The components' .wasm (started by @mtjncn/runtime) holds their state, runs their actions and
+// renders their templates. This file does what touches the page, which the runtime makes slow
+// or can't do at all (it can't construct a WebSocket):
 //
-// - `u-listen`, which the server writes from a component's `#[on(...)]` actions, lists the
-//   events it handles: ones components dispatch, and broadcasts, which it subscribes to through
-//   the page's `window.Echo`.
-// - A component can hold others. When the parent renders again, a child it already has comes back
-//   as a placeholder (`u-placeholder`, with the child's `u-id`), and the page keeps the child as
-//   it is. A placeholder with `u-props` carries new `#[reactive]` props for the child.
-// - `u-lazy` is a component that loads once its placeholder is on screen.
-// - `u-navigate` links swap the page's body without a full load, keeping `u-persist` elements.
+// - reads `u-*` attributes and tells the wasm what happened: `{"kind": "call" | "set" | "event"}`;
+// - morphs in what it renders, and keeps `u-model` inputs in step with its state;
+// - owns the page's two-way socket to the server: `#[server]` calls go on it (or as a `POST`
+//   when it's down), the server's pushes come in on it, and it reconnects by itself.
+//
+// The wasm calls `Unscripted.boot`, `.render`, `.busy`, `.call`, `.subscribe` and `.event`.
 (() => {
   'use strict';
 
-  const UPDATE = '/unscripted/update';
-  const MOUNT = '/unscripted/mount';
-  const UPLOAD = '/unscripted/upload';
+  const SOCKET = '/unscripted/socket';
+  const CALL = '/unscripted/call';
   const EVENTS = ['click', 'dblclick', 'submit', 'input', 'change', 'keydown', 'keyup', 'focusin', 'focusout'];
   const WINDOW_EVENTS = [...EVENTS, 'resize', 'scroll'];
   const ALIASES = { focusin: 'focus', focusout: 'blur' };
@@ -32,32 +28,41 @@
   style.textContent = [
     '[u-loading]:not([u-loading-active]),[u-loading\\.delay]:not([u-loading-active])',
     '[u-loading\\.remove][u-loading-active],[u-loading\\.remove\\.delay][u-loading-active]',
-    '[u-dirty]:not([u-dirty-active])',
     'html:not([u-is-offline]) [u-offline]',
+    'html[u-is-offline] [u-online]',
   ].map((selector) => `${selector}{display:none!important}`).join('') +
     '[u-transition]{transition:opacity .15s ease}' +
     '[u-transition].u-enter-from,[u-transition].u-leave-to{opacity:0}';
   document.head.append(style);
 
-  /** Per root: what's waiting to be sent, and whether a request is out. */
-  const states = new WeakMap();
-  function state(root) {
-    let s = states.get(root);
-    if (!s) {
-      s = { updates: {}, calls: [], props: null, forms: [], busy: false, uploads: 0, leaving: false, typed: new Set(), timer: null };
-      states.set(root, s);
-    }
-    return s;
-  }
+  /** The wasm's callback: everything this tells it goes through here, as JSON. */
+  let wasm = null;
+  /** What happened before the wasm started: sent once it has. */
+  const early = [];
+  const tell = (message) => (wasm ? wasm(JSON.stringify(message)) : early.push(message));
 
-  const rootOf = (el) => el.closest('[u-snapshot]');
-  /** The root and the components inside it. */
-  const componentsIn = (root) => [root, ...root.querySelectorAll('[u-snapshot]')];
-  /** The root's own elements: not ones inside a child component. */
+  const rootOf = (el) => el.closest('[u-component]');
+  const idOf = (root) => root.getAttribute('u-id');
+  /** The root's own elements: not ones inside a component it holds. */
   const own = (root) => [root, ...root.querySelectorAll('*')].filter((el) => rootOf(el) === root);
   const attributes = (el, name) =>
     [...el.attributes].filter((a) => a.name === name || a.name.startsWith(`${name}.`))
       .map((a) => ({ name: a.name, value: a.value, modifiers: a.name.split('.').slice(1) }));
+
+  let nextId = 1;
+  /** Gives each component on the page an id, and lists the ones not yet given to the wasm. */
+  function roots(within = document) {
+    const found = [];
+    for (const root of within.querySelectorAll('[u-component]:not([u-id])')) {
+      root.setAttribute('u-id', `u${nextId++}`);
+      let data = null;
+      try {
+        data = JSON.parse(root.getAttribute('u-data') || 'null');
+      } catch {}
+      found.push({ id: idOf(root), component: root.getAttribute('u-component'), data });
+    }
+    return found;
+  }
 
   // ---- Events ---------------------------------------------------------------------------------
 
@@ -66,7 +71,7 @@
       if (type === 'click') outside(event);
       const root = event.target instanceof Element ? rootOf(event.target) : null;
       if (!root) return;
-      if (type === 'input' || type === 'change') model(event, type);
+      if (type === 'input' || type === 'change') model(event, type, root);
       dispatch(event, root, ALIASES[type] ?? type);
     }, true);
   }
@@ -87,8 +92,7 @@
     if (attr.modifiers.includes('prevent')) event.preventDefault();
     const confirm = el.getAttribute('u-confirm');
     if (confirm !== null && !window.confirm(confirm)) return 'stop';
-    const form = event.type === 'submit' ? event.target.closest('form') : null;
-    call(root, attr.value, form);
+    call(root, attr.value);
     if (attr.modifiers.includes('stop')) {
       event.stopPropagation();
       return 'stop';
@@ -150,8 +154,7 @@
 
   /**
    * Parses `save`, `remove(3)`, `move(1, "up")` or `$parent.save()`. Arguments are JSON, except
-   * that strings may be in single quotes and object keys may be bare, as in `{id: 3}`, which is
-   * handier inside a double-quoted attribute.
+   * that strings may be in single quotes and object keys may be bare, as in `{id: 3}`.
    */
   function parse(expression) {
     const match = expression.trim().match(/^([\w$.]+)\s*(?:\((.*)\))?$/s);
@@ -161,7 +164,6 @@
     try {
       return { method: match[1], args: JSON.parse(`[${args}]`) };
     } catch {
-      // Set the strings aside, so what's inside them isn't touched; quote bare keys; put them back.
       const strings = [];
       const json = args
         .replace(/"(?:\\.|[^"\\])*"|'((?:\\.|[^'\\])*)'/g, (whole, single) => {
@@ -174,65 +176,45 @@
     }
   }
 
-  function call(root, expression, form = null) {
+  function call(root, expression) {
     const { method, args } = parse(expression);
-    // These stay in the browser, or go to another component.
-    if (method === '$dispatch') return deliver({ name: args[0], payload: args[1] ?? null });
-    if (method === '$dispatchTo') return deliver({ to: args[0], name: args[1], payload: args[2] ?? null });
+    if (method === '$dispatch') return tell({ kind: 'event', name: args[0], payload: args[1] ?? null });
+    if (method === '$dispatchTo') return tell({ kind: 'event', to: args[0], name: args[1], payload: args[2] ?? null });
+    if (method === '$set') {
+      root.unscriptedSets = (root.unscriptedSets ?? 0) + 1;
+      return tell({ kind: 'set', root: idOf(root), path: args[0], value: args[1] });
+    }
     if (method.startsWith('$parent.')) {
       const parent = root.parentElement && rootOf(root.parentElement);
       if (!parent) return console.error(`[unscripted] ${expression}: this component has no parent`);
-      return call(parent, `${method.slice(8)}(${JSON.stringify(args).slice(1, -1)})`, form);
+      return call(parent, `${method.slice(8)}(${JSON.stringify(args).slice(1, -1)})`);
     }
-    const s = state(root);
-    if (method === '$set') {
-      s.updates[args[0]] = args[1];
-    } else {
-      s.calls.push({ method, args });
-    }
-    if (form && !s.forms.includes(form)) s.forms.push(form);
-    send(root);
+    tell({ kind: 'call', root: idOf(root), method, args });
   }
 
   // ---- u-model --------------------------------------------------------------------------------
 
   const modelAttr = (el) => attributes(el, 'u-model')[0] ?? null;
 
-  function model(event, type) {
+  /** `u-model` sets the field as you type (`.lazy` or `.blur`: when the field is left). */
+  function model(event, type, root) {
     const el = event.target;
     const bound = modelAttr(el);
     if (!bound) return;
     const { value: path, modifiers } = bound;
-    const root = rootOf(el);
-    const s = state(root);
-    if (el.type === 'file') {
-      if (type === 'change') upload(el, root, path, modifiers);
-      return;
-    }
     const toggles = el.type === 'checkbox' || el.type === 'radio' || el.tagName === 'SELECT';
-
-    if (type === 'input' || (type === 'change' && toggles)) {
-      s.updates[path] = read(el, root, path, modifiers);
-      if (s.busy) s.typed.add(path);
-      dirty(root);
-      if (modifiers.includes('live')) {
-        clearTimeout(s.timer);
-        s.timer = setTimeout(() => send(root), toggles ? 0 : debounce(modifiers));
-      }
-    }
-    if (type === 'change' && modifiers.includes('blur')) send(root);
-  }
-
-  function debounce(modifiers) {
-    const i = modifiers.indexOf('debounce');
-    return i >= 0 ? parseInt(modifiers[i + 1], 10) || 250 : 250;
+    const lazy = modifiers.includes('lazy') || modifiers.includes('blur');
+    if (type === 'input' && (toggles || lazy)) return;
+    if (type === 'change' && !toggles && !lazy) return;
+    root.unscriptedSets = (root.unscriptedSets ?? 0) + 1;
+    tell({ kind: 'set', root: idOf(root), path, value: read(el, root, path, modifiers) });
   }
 
   function read(el, root, path, modifiers) {
     if (el.type === 'checkbox') {
-      const current = get(data(root), path);
+      const current = get(state(root), path);
       if (Array.isArray(current)) {
-        const list = (state(root).updates[path] ?? current).filter((v) => String(v) !== el.value);
+        const list = current.filter((v) => String(v) !== el.value);
         return el.checked ? [...list, el.value] : list;
       }
       return el.checked;
@@ -244,15 +226,20 @@
     return value;
   }
 
-  const data = (root) => JSON.parse(root.getAttribute('u-data') || '{}');
+  /** Each root's state, as the wasm last rendered it. */
+  const states = new WeakMap();
+  const state = (root) => states.get(root) ?? {};
   const get = (object, path) => path.split('.').reduce((v, key) => (v == null ? v : v[key]), object);
 
-  /** Puts the component's state in its u-model inputs, except ones typed in while it rendered. */
-  function syncModels(root, skip = new Set()) {
-    const values = data(root);
+  /**
+   * Puts the state in the root's `u-model` inputs. The focused one too, unless what's been typed
+   * in it hasn't all reached the state yet (`caughtUp`), as when an action is still running.
+   */
+  function syncModels(root, caughtUp) {
+    const values = state(root);
     for (const el of root.querySelectorAll('input, textarea, select')) {
       const bound = modelAttr(el);
-      if (!bound || rootOf(el) !== root || skip.has(bound.value) || el.type === 'file') continue;
+      if (!bound || rootOf(el) !== root || (el === document.activeElement && !caughtUp)) continue;
       const value = get(values, bound.value);
       if (el.type === 'checkbox') el.checked = Array.isArray(value) ? value.map(String).includes(el.value) : !!value;
       else if (el.type === 'radio') el.checked = String(value) === el.value;
@@ -262,222 +249,37 @@
     }
   }
 
-  /** Shows `u-dirty` elements while u-model changes wait to be sent (`u-dirty="field"` for one). */
-  function dirty(root) {
-    const s = state(root);
-    const values = data(root);
-    const changed = Object.keys(s.updates).filter((path) => JSON.stringify(s.updates[path]) !== JSON.stringify(get(values, path)));
-    for (const el of own(root)) {
-      if (!el.hasAttribute('u-dirty')) continue;
-      const target = el.getAttribute('u-dirty');
-      el.toggleAttribute('u-dirty-active', target ? changed.includes(target) : changed.length > 0);
-    }
+  // ---- What the wasm calls ------------------------------------------------------------------
+
+  function byId(id) {
+    return document.querySelector(`[u-id="${CSS.escape(id)}"]`);
   }
 
-  // ---- Uploads --------------------------------------------------------------------------------
-
-  /** Uploads a file input's files as soon as they're chosen; the field gets their tokens. */
-  async function upload(el, root, path, modifiers) {
-    const s = state(root);
-    s.uploads++;
-    loading(root, [path], true);
-    const body = new FormData();
-    for (const file of el.files) body.append('files[]', file);
-    try {
-      const response = await fetch(UPLOAD, { method: 'POST', headers: headers({ Accept: 'application/json' }), body });
-      if (!response.ok) throw Object.assign(new Error(`${response.status}`), { response });
-      const { tokens } = await response.json();
-      s.updates[path] = el.multiple ? tokens : tokens[0] ?? null;
-    } catch (error) {
-      await fail(root, error);
-    } finally {
-      s.uploads--;
-      loading(root, [path], false);
-    }
-    if (modifiers.includes('live') || s.calls.length) send(root);
-  }
-
-  // ---- Requests -------------------------------------------------------------------------------
-
-  function headers(extra = {}) {
-    const socket = window.Echo?.socketId?.();
-    return { 'X-Requested-With': 'XMLHttpRequest', ...(socket ? { 'X-Socket-ID': socket } : {}), ...csrf(), ...extra };
-  }
-
-  function csrf() {
-    const meta = document.querySelector('meta[name="csrf-token"]');
-    if (meta) return { 'X-CSRF-TOKEN': meta.content };
-    const cookie = document.cookie.split('; ').find((c) => c.startsWith('XSRF-TOKEN='));
-    return cookie ? { 'X-XSRF-TOKEN': decodeURIComponent(cookie.slice(11)) } : {};
-  }
-
-  /** Posts to one of the routes: the body is one JSON-encoded string, which the server's input middleware leaves alone. */
-  const post = (url, body) =>
-    fetch(url, {
-      method: 'POST',
-      headers: headers({ 'Content-Type': 'application/json', Accept: 'application/json' }),
-      body: JSON.stringify({ update: JSON.stringify(body) }),
-    });
-
-  async function send(root) {
-    const s = state(root);
-    // What's queued goes when this request, or the upload it waits for, is done.
-    if (s.busy || s.uploads || s.leaving) return;
-    if (s.calls.length === 0 && Object.keys(s.updates).length === 0 && !s.props) return;
-
-    const calls = s.calls.splice(0);
-    const forms = s.forms.splice(0);
-    const updates = s.updates;
-    const props = s.props;
-    s.updates = {};
-    s.props = null;
-    s.busy = true;
-    s.typed.clear();
-    const names = calls.map((c) => c.method);
-    loading(root, names, true);
-    const unlock = lock(forms);
-
-    try {
-      const response = await post(UPDATE, { snapshot: root.getAttribute('u-snapshot'), updates, calls, ...(props ? { props } : {}) });
-      if (!response.ok) throw Object.assign(new Error(`${response.status}`), { response });
-      const reply = (response.headers.get('content-type') ?? '').includes('ndjson')
-        ? await streamed(root, response)
-        : await response.json();
-      if (reply.error) throw Object.assign(new Error(reply.error.message), { status: reply.error.status });
-      if (reply.redirect) {
-        s.leaving = true;
-        location.assign(reply.redirect);
-        return;
-      }
-      replace(root, reply.html, s);
-      (reply.dispatches ?? []).forEach(deliver);
-    } catch (error) {
-      await fail(root, error);
-    } finally {
-      s.busy = false;
-      unlock();
-      loading(root, names, false);
-      dirty(root);
-    }
-    send(root);
-  }
-
-  /** Reads a `#[stream]` action's answer: lines of streamed text, then the rendered component. */
-  async function streamed(root, response) {
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    let last = {};
-    for (;;) {
-      const { done, value } = await reader.read();
-      buffer += decoder.decode(value ?? new Uint8Array(), { stream: !done });
-      const lines = buffer.split('\n');
-      buffer = lines.pop();
-      for (const line of lines.filter(Boolean)) {
-        const message = JSON.parse(line);
-        if (message.stream) {
-          const { to, content, replace } = message.stream;
-          for (const el of own(root).filter((el) => el.getAttribute('u-stream') === to)) {
-            el.textContent = replace ? content : el.textContent + content;
-          }
-        } else {
-          last = message;
-        }
-      }
-      if (done) return last;
-    }
-  }
-
-  /** Disables a submitted form's buttons and makes its fields read-only until the request is back. */
-  function lock(forms) {
-    const saved = [];
-    for (const form of forms) {
-      for (const el of form.elements) {
-        saved.push([el, el.disabled, el.readOnly]);
-        if (el.tagName === 'BUTTON' || el.type === 'submit') el.disabled = true;
-        else if ('readOnly' in el) el.readOnly = true;
-      }
-    }
-    return () => saved.forEach(([el, disabled, readOnly]) => Object.assign(el, { disabled, readOnly }));
-  }
-
-  function replace(root, html, s) {
+  /** Morphs in a component the wasm rendered, then starts what's new in it. */
+  function render(id, html, json, sets) {
+    const root = byId(id);
+    if (!root) return;
     const template = document.createElement('template');
     template.innerHTML = html.trim();
     morph(root, template.content.firstElementChild);
-    syncModels(root, s.typed);
-    started.add(root);
-    begin(root);
+    try {
+      states.set(root, JSON.parse(json));
+    } catch {}
+    syncModels(root, sets >= (root.unscriptedSets ?? 0));
+    wire(root);
+    poll(root);
+    init(root);
   }
 
-  /** Roots whose u-model inputs have been filled from their state already. */
-  const started = new WeakSet();
-
-  /** Starts the root and any components in it: models, polls, listeners, `u-init` and lazy children. */
-  function begin(root) {
-    for (const component of componentsIn(root)) {
-      if (!started.has(component)) {
-        started.add(component);
-        syncModels(component);
-      }
-      poll(component);
-      subscribe(component);
-      wire(component);
-      init(component);
-      url(component);
-    }
-    root.querySelectorAll('[u-lazy]').forEach((el) => lazy.observe(el));
-    if (root.hasAttribute('u-lazy')) lazy.observe(root);
-  }
-
-  async function fail(root, error) {
-    const status = error.response?.status ?? error.status;
-    const type = error.response?.headers.get('content-type') ?? '';
-    const body = error.response ? await error.response.text() : error.message;
-    root.dispatchEvent(new CustomEvent('unscripted:error', { bubbles: true, detail: { status, body } }));
-    if (status === 419) {
-      if (window.confirm('This page has expired. Reload it?')) location.reload();
-      return;
-    }
-    console.error(`[unscripted] ${root.getAttribute('u-component') ?? ''}: ${status ?? ''}`, body);
-    modal(status, body, type);
-  }
-
-  /** Shows a failed request's answer over the page, as Livewire does. Click or Escape closes it. */
-  function modal(status, body, type) {
-    document.getElementById('unscripted-error')?.remove();
-    const overlay = document.createElement('div');
-    overlay.id = 'unscripted-error';
-    overlay.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:rgba(0,0,0,.6);padding:4vh 4vw;box-sizing:border-box';
-    const frame = document.createElement('iframe');
-    frame.style.cssText = 'width:100%;height:100%;border:0;border-radius:8px;background:#fff';
-    let content = body;
-    if (!type.includes('html')) {
-      try {
-        content = JSON.stringify(JSON.parse(body), null, 2);
-      } catch {}
-      content = `<pre style="white-space:pre-wrap;font:14px/1.5 ui-monospace,monospace;padding:16px">${status ?? 'Error'}\n\n${content
-        .replace(/&/g, '&amp;').replace(/</g, '&lt;')}</pre>`;
-    }
-    frame.srcdoc = content;
-    overlay.append(frame);
-    const close = () => {
-      overlay.remove();
-      document.removeEventListener('keydown', escape);
-    };
-    const escape = (event) => event.key === 'Escape' && close();
-    overlay.addEventListener('click', close);
-    document.addEventListener('keydown', escape);
-    document.body.append(overlay);
-  }
-
-  /** Shows `u-loading` elements while their action, or upload, waits (`.delay`: only after 200 ms). */
-  function loading(root, names, on) {
+  /** Shows `u-loading` elements while their action runs (`.delay`: only after 200 ms). */
+  function busy(id, method, on) {
+    const root = byId(id);
+    if (!root) return;
     for (const el of own(root)) {
       const attr = attributes(el, 'u-loading')[0];
       if (!attr) continue;
       const target = attr.value;
-      const active = on && (!target || target.split(',').some((t) => names.includes(t.trim())));
+      const active = on && (!target || target.split(',').some((t) => t.trim() === method));
       clearTimeout(el.unscriptedDelay);
       if (active && attr.modifiers.includes('delay')) {
         el.unscriptedDelay = setTimeout(() => el.toggleAttribute('u-loading-active', true), LOADING_DELAY);
@@ -491,22 +293,10 @@
   // ---- Morph ----------------------------------------------------------------------------------
 
   /** Attributes the page sets itself, which a render mustn't take away. */
-  const KEEP = new Set(['u-loading-active', 'u-busy', 'u-props-hash', 'u-dirty-active']);
+  const KEEP = new Set(['u-loading-active', 'u-busy', 'u-data', 'u-id']);
 
   /** Makes `from` look like `to`, keeping the elements that are still there. */
   function morph(from, to) {
-    if (from.nodeType === Node.ELEMENT_NODE && to.nodeType === Node.ELEMENT_NODE && to.hasAttribute('u-placeholder')) {
-      if (from.getAttribute('u-id') === to.getAttribute('u-id')) {
-        // A child the parent already had: keep it, state and all, and pass it new reactive props.
-        const hash = to.getAttribute('u-props-hash');
-        if (to.hasAttribute('u-props') && hash !== from.getAttribute('u-props-hash')) {
-          from.setAttribute('u-props-hash', hash);
-          state(from).props = to.getAttribute('u-props');
-          send(from);
-        }
-        return;
-      }
-    }
     if (from.nodeType !== to.nodeType || from.nodeName !== to.nodeName) {
       from.replaceWith(to);
       return;
@@ -516,6 +306,8 @@
       return;
     }
     if (from.hasAttribute('u-ignore')) return;
+    // A component inside this one renders itself: leave it.
+    if (from !== to && from.hasAttribute('u-id') && to.getAttribute('u-component') && !to.hasAttribute('u-id')) return;
 
     for (const attr of [...from.attributes]) {
       if (!to.hasAttribute(attr.name) && !KEEP.has(attr.name)) from.removeAttribute(attr.name);
@@ -535,9 +327,7 @@
   }
 
   const keyOf = (node) =>
-    node.nodeType === Node.ELEMENT_NODE && !node.hasAttribute('u-leaving')
-      ? node.getAttribute('u-key') ?? node.getAttribute('u-id') ?? (node.id || null)
-      : null;
+    node.nodeType === Node.ELEMENT_NODE && !node.hasAttribute('u-leaving') ? node.getAttribute('u-key') ?? (node.id || null) : null;
 
   function morphChildren(from, to) {
     const keyed = new Map();
@@ -545,9 +335,6 @@
       const key = keyOf(child);
       if (key !== null) keyed.set(key, child);
     }
-
-    // Keyed children the new render doesn't have go where they are, so one fading out with
-    // `u-transition` keeps its place while the others settle around it.
     const kept = new Set([...to.childNodes].map(keyOf).filter((key) => key !== null));
     const gone = (node) =>
       node.nodeType === Node.ELEMENT_NODE && (node.hasAttribute('u-leaving') || (keyOf(node) !== null && !kept.has(keyOf(node))));
@@ -567,7 +354,6 @@
       } else if (current && keyOf(current) === null && current.nodeName === next.nodeName) {
         match = current;
       }
-
       if (match) {
         if (match !== current) from.insertBefore(match, current);
         current = match.nextSibling;
@@ -584,13 +370,11 @@
     }
   }
 
-  /** Removes a node the new render doesn't have, fading it out first if it has `u-transition`. */
   function discard(node) {
     if (node.nodeType === Node.ELEMENT_NODE && node.hasAttribute('u-transition')) leave(node);
     else node.remove();
   }
 
-  /** `u-transition`: an element starts with `u-enter-from`, and ends with `u-leave-to`, for CSS to animate. */
   function enter(el) {
     el.classList.add('u-enter-from');
     requestAnimationFrame(() => requestAnimationFrame(() => el.classList.remove('u-enter-from')));
@@ -605,9 +389,8 @@
     setTimeout(done, 1000);
   }
 
-  // ---- u-init, u-poll, #[url] -----------------------------------------------------------------
+  // ---- u-init and u-poll -----------------------------------------------------------------------
 
-  /** Elements whose `u-init` has run. */
   const inited = new WeakSet();
 
   /** Calls each `u-init` once, when its element first appears. */
@@ -619,10 +402,9 @@
     }
   }
 
-  /** Each polling element's timer, and the attribute it was started for. */
   const polls = new Map();
 
-  /** Starts a timer for each `u-poll` in the root, and stops ones whose attribute changed. */
+  /** `u-poll.5s="action"`: calls the action on a timer, 2 s by default, while the tab is shown. */
   function poll(root) {
     for (const el of own(root)) {
       const attr = attributes(el, 'u-poll')[0];
@@ -634,247 +416,128 @@
         polls.delete(el);
       }
       if (!attr) continue;
-
-      const expression = attr.value.trim() || '$refresh';
+      let ms = 2000;
+      for (const m of attr.modifiers) {
+        const match = m.match(/^(\d+)(ms|s)$/);
+        if (match) ms = Number(match[1]) * (match[2] === 's' ? 1000 : 1);
+      }
       const timer = setInterval(() => {
         if (!el.isConnected) {
           clearInterval(timer);
           polls.delete(el);
-          return;
+        } else if (!document.hidden) {
+          call(root, attr.value.trim() || '$refresh');
         }
-        const s = state(root);
-        // Skip a tick in a hidden tab, or while the component is still busy with the last one.
-        if (document.hidden || s.busy || s.calls.length) return;
-        call(root, expression);
-      }, interval(attr.modifiers));
+      }, ms);
       polls.set(el, { spec, timer });
     }
   }
 
-  /** `u-poll.5s` or `u-poll.500ms`; 2 seconds by default. */
-  function interval(modifiers) {
-    for (const m of modifiers) {
-      const match = m.match(/^(\d+)(ms|s)$/);
-      if (match) return Number(match[1]) * (match[2] === 's' ? 1000 : 1);
-    }
-    return 2000;
-  }
+  // ---- The socket ------------------------------------------------------------------------------
 
-  /** Puts the component's `#[url]` fields in the address bar. Empty values are left out. */
-  function url(root) {
-    const fields = JSON.parse(root.getAttribute('u-url') || '[]');
-    if (!fields.length) return;
-    const values = data(root);
-    const params = new URLSearchParams(location.search);
-    for (const field of fields) {
-      const value = values[field];
-      if (value === '' || value === null || value === undefined || value === false) params.delete(field);
-      else params.set(field, typeof value === 'object' ? JSON.stringify(value) : String(value));
-    }
-    const query = params.toString();
-    const next = `${location.pathname}${query ? `?${query}` : ''}${location.hash}`;
-    if (next !== `${location.pathname}${location.search}${location.hash}`) history.replaceState(history.state, '', next);
-  }
+  let socket = null;
+  let delay = 250;
+  let topics = [];
+  /** Calls sent on the socket and not yet answered: failed if it drops. */
+  const waiting = new Map();
 
-  // ---- Lazy components ------------------------------------------------------------------------
-
-  /** Loads a `u-lazy` placeholder's component once it's on screen. */
-  const lazy = new IntersectionObserver((entries) => {
-    for (const entry of entries) {
-      if (!entry.isIntersecting) continue;
-      lazy.unobserve(entry.target);
-      load(entry.target);
-    }
-  });
-
-  async function load(el) {
-    try {
-      const response = await post(MOUNT, { token: el.getAttribute('u-lazy') });
-      if (!response.ok) throw Object.assign(new Error(`${response.status}`), { response });
-      const { html } = await response.json();
-      const template = document.createElement('template');
-      template.innerHTML = html.trim();
-      const root = template.content.firstElementChild;
-      if (el.hasAttribute('u-props-hash')) root.setAttribute('u-props-hash', el.getAttribute('u-props-hash'));
-      el.replaceWith(root);
-      begin(root);
-    } catch (error) {
-      await fail(el, error);
-    }
-  }
-
-  // ---- Broadcasts -----------------------------------------------------------------------------
-
-  /** Per root: its Echo subscriptions, by listener; and every subscription, to drop old pages' ones. */
-  const subscriptions = new WeakMap();
-  const everySubscription = new Set();
-  let warned = false;
-
-  /** Subscribes without letting a broken Echo setup fail the update that just rendered. */
-  function subscribe(root) {
-    try {
-      listen(root);
-    } catch (error) {
-      console.error('[unscripted] subscribing to broadcasts failed', error);
-    }
-  }
-
-  /** Subscribes to the root's `u-listen` broadcasts, and drops ones it no longer lists. */
-  function listen(root) {
-    // Component events need no subscription: `deliver` finds their listeners.
-    const wanted = JSON.parse(root.getAttribute('u-listen') || '[]').filter((l) => l.kind !== 'event');
-    const current = subscriptions.get(root) ?? new Map();
-    subscriptions.set(root, current);
-    if (wanted.length && !window.Echo) {
-      if (!warned) console.warn('[unscripted] a component listens for broadcasts, but the page has no window.Echo');
-      warned = true;
-      return;
-    }
-
-    const keys = new Set();
-    for (const { kind, channel, event, method } of wanted) {
-      const key = `${kind}:${channel}:${event}:${method}`;
-      keys.add(key);
-      if (current.has(key)) continue;
-      const echo = kind === 'private' ? Echo.private(channel) : kind === 'presence' ? Echo.join(channel) : Echo.channel(channel);
-      // A leading dot: Echo uses the event's name as written, with no namespace.
-      const name = `.${event}`;
-      const callback = (payload) => {
-        if (!root.isConnected) return;
-        state(root).calls.push({ method, args: [payload] });
-        send(root);
-      };
-      echo.listen(name, callback);
-      const subscription = { root, echo, name, callback };
-      current.set(key, subscription);
-      everySubscription.add(subscription);
-    }
-    for (const [key, subscription] of current) {
-      if (keys.has(key)) continue;
-      stopListening(subscription);
-      current.delete(key);
-    }
-  }
-
-  function stopListening(subscription) {
-    subscription.echo.stopListening(subscription.name, subscription.callback);
-    everySubscription.delete(subscription);
-  }
-
-  // ---- Events between components ------------------------------------------------------------
-
-  /**
-   * Delivers a dispatched event: to `window` as a CustomEvent, and to each component listening
-   * for it with `#[on("name")]` (only components named `to`, if it's set).
-   */
-  function deliver({ name, payload = null, to }) {
-    window.dispatchEvent(new CustomEvent(name, { detail: payload }));
-    for (const root of document.querySelectorAll('[u-listen]')) {
-      if (to && root.getAttribute('u-component') !== to) continue;
-      for (const l of JSON.parse(root.getAttribute('u-listen'))) {
-        if (l.kind !== 'event' || l.event !== name) continue;
-        state(root).calls.push({ method: l.method, args: [payload] });
-        send(root);
+  function connect() {
+    const url = new URL(SOCKET, location.href);
+    url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+    socket = new WebSocket(url);
+    socket.onopen = () => {
+      delay = 250;
+      socket.send(JSON.stringify({ subscribe: topics }));
+      online(true);
+    };
+    socket.onmessage = (event) => {
+      let message;
+      try {
+        message = JSON.parse(event.data);
+      } catch {
+        return;
       }
-    }
+      if ('push' in message) tell({ kind: 'push', topic: message.push, data: message.data });
+      else if ('id' in message) {
+        waiting.delete(message.id);
+        tell({ kind: 'reply', ...message });
+      }
+    };
+    socket.onclose = () => {
+      for (const id of waiting.keys()) tell({ kind: 'reply', id, err: { status: 0, message: 'the connection dropped' } });
+      waiting.clear();
+      online(false);
+      setTimeout(connect, (delay = Math.min(delay * 2, 5000)));
+    };
   }
 
-  // ---- u-navigate -----------------------------------------------------------------------------
+  let isOnline = null;
+  /** Tells the components (`#[on("online")]`, `#[on("offline")]`) and the page (`u-offline`). */
+  function online(state) {
+    document.documentElement.toggleAttribute('u-is-offline', !state);
+    if (state === isOnline) return;
+    const first = isOnline === null;
+    isOnline = state;
+    if (!first || !state) tell({ kind: state ? 'online' : 'offline' });
+  }
 
-  document.addEventListener('click', (event) => {
-    const link = event.target instanceof Element ? event.target.closest('a[u-navigate]') : null;
-    if (!link || event.defaultPrevented || event.button !== 0) return;
-    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || (link.target && link.target !== '_self')) return;
-    const target = new URL(link.href, location.href);
-    if (target.origin !== location.origin) return;
-    event.preventDefault();
-    navigate(target.href, true);
-  });
-
-  window.addEventListener('popstate', (event) => {
-    if (event.state?.unscripted) navigate(location.href, false);
-  });
-
-  /** Swaps in the next page's body, keeping `u-persist` elements, and its new head tags. */
-  async function navigate(href, push) {
-    let html;
-    try {
-      const response = await fetch(href, { headers: { Accept: 'text/html', 'X-Unscripted-Navigate': '1' } });
-      if (!(response.headers.get('content-type') ?? '').includes('html')) throw new Error('not a page');
-      html = await response.text();
-      href = response.url || href;
-    } catch {
-      location.href = href;
+  /** Sends a `#[server]` call: on the socket, or as a `POST` while it's down. */
+  async function serverCall(json) {
+    const message = JSON.parse(json);
+    if (socket?.readyState === WebSocket.OPEN) {
+      waiting.set(message.id, true);
+      socket.send(json);
       return;
     }
-    const next = new DOMParser().parseFromString(html, 'text/html');
-
-    for (const el of document.querySelectorAll('[u-persist]')) {
-      const twin = next.querySelector(`[u-persist="${CSS.escape(el.getAttribute('u-persist'))}"]`);
-      if (twin) twin.replaceWith(el);
+    try {
+      const response = await fetch(CALL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-Requested-With': 'XMLHttpRequest', ...csrf() },
+        body: JSON.stringify({ update: json }),
+      });
+      if (!response.ok) {
+        const text = await response.text();
+        tell({ kind: 'reply', id: message.id, err: { status: response.status, message: text.slice(0, 500) } });
+        return;
+      }
+      tell({ kind: 'reply', ...(await response.json()) });
+    } catch {
+      tell({ kind: 'reply', id: message.id, err: { status: 0, message: 'the server can\'t be reached' } });
     }
-
-    const present = new Set([...document.head.children].map(identity));
-    for (const el of next.head.children) {
-      if (el.tagName === 'TITLE' || present.has(identity(el))) continue;
-      document.head.append(el.tagName === 'SCRIPT' ? revive(el) : el.cloneNode(true));
-    }
-    document.title = next.title;
-
-    const loaded = new Set([...document.scripts].map((s) => s.src).filter(Boolean));
-    const body = document.adoptNode(next.body);
-    for (const script of body.querySelectorAll('script')) {
-      if (script.src && loaded.has(script.src)) continue;
-      script.replaceWith(revive(script));
-    }
-    document.body.replaceWith(body);
-
-    for (const subscription of [...everySubscription]) {
-      if (!subscription.root.isConnected) stopListening(subscription);
-    }
-    if (push) history.pushState({ unscripted: true }, '', href);
-    const hash = new URL(href).hash;
-    if (hash && document.querySelector(hash)) document.querySelector(hash).scrollIntoView();
-    else if (push) window.scrollTo(0, 0);
-    start();
   }
 
-  const identity = (el) => `${el.tagName}|${el.getAttribute('src') ?? el.getAttribute('href') ?? el.outerHTML}`;
-
-  /** A copy of a script that runs when it's added, as a parsed one wouldn't. */
-  function revive(script) {
-    const copy = document.createElement('script');
-    for (const attr of script.attributes) copy.setAttribute(attr.name, attr.value);
-    copy.textContent = script.textContent;
-    return copy;
+  function csrf() {
+    const meta = document.querySelector('meta[name="csrf-token"]');
+    if (meta) return { 'X-CSRF-TOKEN': meta.content };
+    const cookie = document.cookie.split('; ').find((c) => c.startsWith('XSRF-TOKEN='));
+    return cookie ? { 'X-XSRF-TOKEN': decodeURIComponent(cookie.slice(11)) } : {};
   }
 
-  // ---- Start ----------------------------------------------------------------------------------
+  window.addEventListener('offline', () => online(false));
+  window.addEventListener('online', () => socket?.readyState === WebSocket.OPEN && online(true));
 
-  /** For your own scripts: `Unscripted.dispatch('saved', {id: 3})`, `Unscripted.navigate('/todos')`. */
+  // ---- The API --------------------------------------------------------------------------------
+
   window.Unscripted = {
-    dispatch: (name, payload) => deliver({ name, payload }),
-    dispatchTo: (to, name, payload) => deliver({ to, name, payload }),
-    navigate: (href) => navigate(new URL(href, location.href).href, true),
+    /** The wasm starts: it gets the page's components, and what happened meanwhile. */
+    boot(handler) {
+      wasm = handler;
+      setTimeout(() => early.splice(0).forEach((message) => wasm(JSON.stringify(message))));
+      if (!socket) connect();
+      return JSON.stringify(roots());
+    },
+    render,
+    busy,
+    call: serverCall,
+    subscribe(json) {
+      topics = JSON.parse(json);
+      if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ subscribe: topics }));
+    },
+    event(name, json) {
+      window.dispatchEvent(new CustomEvent(name, { detail: JSON.parse(json) }));
+    },
+    /** For your own scripts: `Unscripted.dispatch('saved', {id: 3})`. */
+    dispatch: (name, payload = null) => tell({ kind: 'event', name, payload }),
+    dispatchTo: (to, name, payload = null) => tell({ kind: 'event', to, name, payload }),
   };
-
-  const offline = () => document.documentElement.toggleAttribute('u-is-offline', !navigator.onLine);
-  window.addEventListener('online', offline);
-  window.addEventListener('offline', offline);
-
-  function start() {
-    offline();
-    if (!history.state?.unscripted) history.replaceState({ ...history.state, unscripted: true }, '');
-    for (const root of document.querySelectorAll('[u-snapshot]')) {
-      if (!root.parentElement?.closest('[u-snapshot]')) begin(root);
-    }
-    document.querySelectorAll('[u-lazy]').forEach((el) => lazy.observe(el));
-    // Echo is often set up by a module script, which can run after this one: subscribe again
-    // once the page has loaded. Subscribing twice does nothing.
-    if (!window.Echo && document.readyState !== 'complete') {
-      window.addEventListener('load', () => document.querySelectorAll('[u-snapshot]').forEach(subscribe), { once: true });
-    }
-  }
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);
-  else start();
 })();

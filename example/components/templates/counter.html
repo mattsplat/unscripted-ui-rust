@@ -1,0 +1,12 @@
+<section class="card">
+    <h2>Counter</h2>
+    <p class="count">{{ count }}</p>
+    <p>
+        <button u-on:click="decrement">−</button>
+        <button u-on:click="increment">+</button>
+        <button u-on:click="save">Save on the server</button>
+        <span u-loading="save">Saving…</span>
+    </p>
+    <p>Saved on the server: <b>{{ saved }}</b> · Heard from the server: <b>{{ heard if heard is not none else "nothing yet" }}</b></p>
+    {% if problem %}<p class="error">{{ problem }}</p>{% endif %}
+</section>

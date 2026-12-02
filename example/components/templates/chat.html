@@ -1,0 +1,13 @@
+<section class="card">
+    <h2>Chat <small u-offline>offline: your message waits here</small></h2>
+    <ul>
+        {% for message in messages %}<li u-key="{{ message.id }}"><b>{{ message.name }}</b> {{ message.text }}</li>{% else %}<li class="muted">No messages yet.</li>{% endfor %}
+    </ul>
+    <form u-on:submit.prevent="send">
+        <input u-model="name" placeholder="Name" size="8">
+        <input u-model="draft" placeholder="Say something">
+        <button>Send</button>
+    </form>
+    {% if error("draft") %}<p class="error">{{ error("draft") }}</p>{% endif %}
+    {% if notice %}<p class="muted">{{ notice }}</p>{% endif %}
+</section>

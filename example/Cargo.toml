@@ -1,0 +1,12 @@
+# An app with components that run in the browser. `components` is compiled twice: to wasm for
+# the browser (../scripts/build-wasm.sh) and natively for `app`, the Laravel-for-Rust server.
+[workspace]
+members = ["components", "app"]
+resolver = "3"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
