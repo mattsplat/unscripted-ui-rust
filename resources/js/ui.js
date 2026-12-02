@@ -6,8 +6,9 @@
 //
 // - reads `u-*` attributes and tells the wasm what happened: `{"kind": "call" | "set" | "event"}`;
 // - morphs in what it renders, and keeps `u-model` inputs in step with its state;
-// - owns the page's two-way socket to the server: `#[server]` calls go on it (or as a `POST`
-//   when it's down), the server's pushes come in on it, and it reconnects by itself.
+// - talks to the server: `#[server]` calls go as `POST`s, and the page polls for changed topics;
+//   or, with `Ui::new().socket()`, all of it goes over one two-way socket that reconnects by
+//   itself, on which the server also pushes data.
 //
 // The wasm calls `Unscripted.boot`, `.render`, `.busy`, `.call`, `.subscribe` and `.event`.
 (() => {
@@ -15,6 +16,12 @@
 
   const SOCKET = '/unscripted/socket';
   const CALL = '/unscripted/call';
+  const CHANGES = '/unscripted/changes';
+  const UPLOAD = '/unscripted/upload';
+  // `unscripted_scripts()` says how this app talks to its server.
+  const me = document.currentScript;
+  const TRANSPORT = me?.dataset.transport ?? 'http';
+  const POLL = Number(me?.dataset.poll ?? 5000);
   const EVENTS = ['click', 'dblclick', 'submit', 'input', 'change', 'keydown', 'keyup', 'focusin', 'focusout'];
   const WINDOW_EVENTS = [...EVENTS, 'resize', 'scroll'];
   const ALIASES = { focusin: 'focus', focusout: 'blur' };
@@ -59,7 +66,15 @@
       try {
         data = JSON.parse(root.getAttribute('u-data') || 'null');
       } catch {}
-      found.push({ id: idOf(root), component: root.getAttribute('u-component'), data });
+      const parent = root.parentElement?.closest('[u-component]');
+      found.push({
+        id: idOf(root),
+        component: root.getAttribute('u-component'),
+        data,
+        parent: parent ? idOf(parent) : null,
+        key: root.getAttribute('u-child'),
+        tag: root.tagName.toLowerCase(),
+      });
     }
     return found;
   }
@@ -92,6 +107,8 @@
     if (attr.modifiers.includes('prevent')) event.preventDefault();
     const confirm = el.getAttribute('u-confirm');
     if (confirm !== null && !window.confirm(confirm)) return 'stop';
+    // A submitted form is locked while its action runs: see `busy`.
+    if (event.type === 'submit') root.unscriptedForm = event.target.closest('form');
     call(root, attr.value);
     if (attr.modifiers.includes('stop')) {
       event.stopPropagation();
@@ -202,6 +219,10 @@
     const bound = modelAttr(el);
     if (!bound) return;
     const { value: path, modifiers } = bound;
+    if (el.type === 'file') {
+      if (type === 'change') upload(el, root, path);
+      return;
+    }
     const toggles = el.type === 'checkbox' || el.type === 'radio' || el.tagName === 'SELECT';
     const lazy = modifiers.includes('lazy') || modifiers.includes('blur');
     if (type === 'input' && (toggles || lazy)) return;
@@ -239,7 +260,7 @@
     const values = state(root);
     for (const el of root.querySelectorAll('input, textarea, select')) {
       const bound = modelAttr(el);
-      if (!bound || rootOf(el) !== root || (el === document.activeElement && !caughtUp)) continue;
+      if (!bound || rootOf(el) !== root || el.type === 'file' || (el === document.activeElement && !caughtUp)) continue;
       const value = get(values, bound.value);
       if (el.type === 'checkbox') el.checked = Array.isArray(value) ? value.map(String).includes(el.value) : !!value;
       else if (el.type === 'radio') el.checked = String(value) === el.value;
@@ -269,6 +290,8 @@
     wire(root);
     poll(root);
     init(root);
+    url(root);
+    root.querySelectorAll('[u-lazy]').forEach((el) => lazy.observe(el));
   }
 
   /** Shows `u-loading` elements while their action runs (`.delay`: only after 200 ms). */
@@ -288,6 +311,23 @@
       }
     }
     root.toggleAttribute('u-busy', on);
+    if (on && root.unscriptedForm) {
+      root.unscriptedUnlock = lock(root.unscriptedForm);
+      root.unscriptedForm = null;
+    } else if (!on && root.unscriptedUnlock) {
+      root.unscriptedUnlock();
+      root.unscriptedUnlock = null;
+    }
+  }
+
+  /** Disables a form's buttons and makes its fields read-only; returns what puts them back. */
+  function lock(form) {
+    const saved = [...form.elements].map((el) => [el, el.disabled, el.readOnly]);
+    for (const el of form.elements) {
+      if (el.tagName === 'BUTTON' || el.type === 'submit') el.disabled = true;
+      else if ('readOnly' in el) el.readOnly = true;
+    }
+    return () => saved.forEach(([el, disabled, readOnly]) => Object.assign(el, { disabled, readOnly }));
   }
 
   // ---- Morph ----------------------------------------------------------------------------------
@@ -297,6 +337,9 @@
 
   /** Makes `from` look like `to`, keeping the elements that are still there. */
   function morph(from, to) {
+    // A child its parent already has: the child renders itself, so keep it.
+    if (to.nodeType === Node.ELEMENT_NODE && to.hasAttribute('u-placeholder') && from.nodeType === Node.ELEMENT_NODE &&
+      from.getAttribute('u-id') === to.getAttribute('u-id')) return;
     if (from.nodeType !== to.nodeType || from.nodeName !== to.nodeName) {
       from.replaceWith(to);
       return;
@@ -306,8 +349,6 @@
       return;
     }
     if (from.hasAttribute('u-ignore')) return;
-    // A component inside this one renders itself: leave it.
-    if (from !== to && from.hasAttribute('u-id') && to.getAttribute('u-component') && !to.hasAttribute('u-id')) return;
 
     for (const attr of [...from.attributes]) {
       if (!to.hasAttribute(attr.name) && !KEEP.has(attr.name)) from.removeAttribute(attr.name);
@@ -327,7 +368,9 @@
   }
 
   const keyOf = (node) =>
-    node.nodeType === Node.ELEMENT_NODE && !node.hasAttribute('u-leaving') ? node.getAttribute('u-key') ?? (node.id || null) : null;
+    node.nodeType === Node.ELEMENT_NODE && !node.hasAttribute('u-leaving')
+      ? node.getAttribute('u-key') ?? node.getAttribute('u-id') ?? (node.id || null)
+      : null;
 
   function morphChildren(from, to) {
     const keyed = new Map();
@@ -433,13 +476,15 @@
     }
   }
 
-  // ---- The socket ------------------------------------------------------------------------------
+  // ---- Talking to the server --------------------------------------------------------------
 
   let socket = null;
   let delay = 250;
-  let topics = [];
-  /** Calls sent on the socket and not yet answered: failed if it drops. */
+  /** The topics the page listens to: `push` (data, socket only) and `changed`. */
+  let topics = { push: [], changed: [] };
+  /** Calls sent and not yet answered, by id: the component that made each. */
   const waiting = new Map();
+  let warnedPush = false;
 
   function connect() {
     const url = new URL(SOCKET, location.href);
@@ -447,7 +492,9 @@
     socket = new WebSocket(url);
     socket.onopen = () => {
       delay = 250;
-      socket.send(JSON.stringify({ subscribe: topics }));
+      socket.send(JSON.stringify({ subscribe: [...new Set([...topics.push, ...topics.changed])] }));
+      // Something may have changed while the socket was down.
+      if (isOnline === false) topics.changed.forEach((topic) => tell({ kind: 'changed', topic }));
       online(true);
     };
     socket.onmessage = (event) => {
@@ -458,6 +505,8 @@
         return;
       }
       if ('push' in message) tell({ kind: 'push', topic: message.push, data: message.data });
+      else if ('changed' in message) tell({ kind: 'changed', topic: message.changed });
+      else if ('stream' in message) streamed(waiting.get(message.id), [message.stream]);
       else if ('id' in message) {
         waiting.delete(message.id);
         tell({ kind: 'reply', ...message });
@@ -471,6 +520,26 @@
     };
   }
 
+  /** Without the socket: asks the server, every few seconds, which topics changed. */
+  const versions = new Map();
+  async function pollChanges() {
+    if (!topics.changed.length || document.hidden) return;
+    const sent = Object.fromEntries(topics.changed.map((topic) => [topic, versions.get(topic) ?? 0]));
+    try {
+      const response = await post(CHANGES, { topics: sent });
+      if (!response.ok) return;
+      const { versions: now } = await response.json();
+      online(true);
+      for (const [topic, version] of Object.entries(now)) {
+        const seen = versions.get(topic);
+        versions.set(topic, version);
+        if (seen !== undefined && seen !== version) tell({ kind: 'changed', topic });
+      }
+    } catch {
+      online(false);
+    }
+  }
+
   let isOnline = null;
   /** Tells the components (`#[on("online")]`, `#[on("offline")]`) and the page (`u-offline`). */
   function online(state) {
@@ -481,29 +550,8 @@
     if (!first || !state) tell({ kind: state ? 'online' : 'offline' });
   }
 
-  /** Sends a `#[server]` call: on the socket, or as a `POST` while it's down. */
-  async function serverCall(json) {
-    const message = JSON.parse(json);
-    if (socket?.readyState === WebSocket.OPEN) {
-      waiting.set(message.id, true);
-      socket.send(json);
-      return;
-    }
-    try {
-      const response = await fetch(CALL, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-Requested-With': 'XMLHttpRequest', ...csrf() },
-        body: JSON.stringify({ update: json }),
-      });
-      if (!response.ok) {
-        const text = await response.text();
-        tell({ kind: 'reply', id: message.id, err: { status: response.status, message: text.slice(0, 500) } });
-        return;
-      }
-      tell({ kind: 'reply', ...(await response.json()) });
-    } catch {
-      tell({ kind: 'reply', id: message.id, err: { status: 0, message: 'the server can\'t be reached' } });
-    }
+  function headers(extra = {}) {
+    return { 'X-Requested-With': 'XMLHttpRequest', ...csrf(), ...extra };
   }
 
   function csrf() {
@@ -513,8 +561,181 @@
     return cookie ? { 'X-XSRF-TOKEN': decodeURIComponent(cookie.slice(11)) } : {};
   }
 
+  /** Posts as ui.js does: one JSON-encoded string, which the server's input middleware leaves alone. */
+  const post = (url, body) =>
+    fetch(url, {
+      method: 'POST',
+      headers: headers({ 'Content-Type': 'application/json', Accept: 'application/json' }),
+      body: JSON.stringify({ update: JSON.stringify(body) }),
+    });
+
+  /** Sends a `#[server]` call: on the socket, or as a `POST`. */
+  async function serverCall(json) {
+    const message = JSON.parse(json);
+    if (socket?.readyState === WebSocket.OPEN) {
+      waiting.set(message.id, message.root);
+      socket.send(json);
+      return;
+    }
+    try {
+      const response = await post(CALL, message);
+      if (response.status === 419) {
+        if (window.confirm('This page has expired. Reload it?')) location.reload();
+        tell({ kind: 'reply', id: message.id, err: { status: 419, message: 'the page expired' } });
+        return;
+      }
+      if (!response.ok) {
+        tell({ kind: 'reply', id: message.id, err: { status: response.status, message: (await response.text()).slice(0, 500) } });
+        return;
+      }
+      if (TRANSPORT === 'http') online(true);
+      const reply = await response.json();
+      if (reply.streams) streamed(message.root, reply.streams);
+      tell({ kind: 'reply', ...reply });
+    } catch {
+      online(false);
+      tell({ kind: 'reply', id: message.id, err: { status: 0, message: "the server can't be reached" } });
+    }
+  }
+
+  /** Text a server function streamed, into its component's `u-stream` elements. */
+  function streamed(id, chunks) {
+    const root = id && byId(id);
+    if (!root) return;
+    for (const { to, text } of chunks) {
+      for (const el of own(root).filter((el) => el.getAttribute('u-stream') === to)) el.textContent += text;
+    }
+  }
+
+  /** Uploads a file input's files as soon as they're chosen; the field gets an `Upload` for each. */
+  async function upload(el, root, path) {
+    const body = new FormData();
+    for (const file of el.files) body.append('files[]', file);
+    busy(idOf(root), path, true);
+    try {
+      const response = await fetch(UPLOAD, { method: 'POST', headers: headers({ Accept: 'application/json' }), body });
+      if (!response.ok) throw new Error(`${response.status}: ${(await response.text()).slice(0, 300)}`);
+      const { files } = await response.json();
+      root.unscriptedSets = (root.unscriptedSets ?? 0) + 1;
+      tell({ kind: 'set', root: idOf(root), path, value: el.multiple ? files : files[0] ?? null });
+    } catch (error) {
+      failed(0, `The upload didn't work: ${error.message}`);
+    } finally {
+      busy(idOf(root), path, false);
+    }
+  }
+
   window.addEventListener('offline', () => online(false));
-  window.addEventListener('online', () => socket?.readyState === WebSocket.OPEN && online(true));
+  window.addEventListener('online', () => (TRANSPORT === 'http' || socket?.readyState === WebSocket.OPEN) && online(true));
+
+  // ---- Lazy components, the address bar, navigation, failures ------------------------------
+
+  /** Mounts a lazy child once its placeholder is on screen, through the server. */
+  const lazy = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      if (!entry.isIntersecting) continue;
+      const el = entry.target;
+      lazy.unobserve(el);
+      if (!el.hasAttribute('u-id')) el.setAttribute('u-id', `u${nextId++}`);
+      const parent = el.getAttribute('u-parent') ?? (el.parentElement?.closest('[u-component]') && idOf(el.parentElement.closest('[u-component]')));
+      tell({ kind: 'lazy', root: idOf(el), name: el.getAttribute('u-lazy'), props: el.getAttribute('u-props'), parent, key: el.getAttribute('u-child') });
+    }
+  });
+
+  /** Puts the component's `#[url]` fields in the address bar. Empty values are left out. */
+  function url(root) {
+    const fields = JSON.parse(root.getAttribute('u-url') || '[]');
+    if (!fields.length) return;
+    const values = state(root);
+    const params = new URLSearchParams(location.search);
+    for (const field of fields) {
+      const value = values[field];
+      if (value === '' || value === null || value === undefined || value === false) params.delete(field);
+      else params.set(field, typeof value === 'object' ? JSON.stringify(value) : String(value));
+    }
+    const query = params.toString();
+    const next = `${location.pathname}${query ? `?${query}` : ''}${location.hash}`;
+    if (next !== `${location.pathname}${location.search}${location.hash}`) history.replaceState(history.state, '', next);
+  }
+
+  document.addEventListener('click', (event) => {
+    const link = event.target instanceof Element ? event.target.closest('a[u-navigate]') : null;
+    if (!link || event.defaultPrevented || event.button !== 0) return;
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || (link.target && link.target !== '_self')) return;
+    const target = new URL(link.href, location.href);
+    if (target.origin !== location.origin) return;
+    event.preventDefault();
+    navigate(target.href, true);
+  });
+
+  window.addEventListener('popstate', (event) => {
+    if (event.state?.unscripted) navigate(location.href, false);
+  });
+
+  /** Swaps in the next page's body, keeping `u-persist` elements, and starts its components. */
+  async function navigate(href, push = true) {
+    let html;
+    try {
+      const response = await fetch(href, { headers: { Accept: 'text/html', 'X-Unscripted-Navigate': '1' } });
+      if (!(response.headers.get('content-type') ?? '').includes('html')) throw new Error('not a page');
+      html = await response.text();
+      href = response.url || href;
+    } catch {
+      location.href = href;
+      return;
+    }
+    const next = new DOMParser().parseFromString(html, 'text/html');
+    for (const el of document.querySelectorAll('[u-persist]')) {
+      const twin = next.querySelector(`[u-persist="${CSS.escape(el.getAttribute('u-persist'))}"]`);
+      if (twin) twin.replaceWith(el);
+    }
+    const identity = (el) => `${el.tagName}|${el.getAttribute('src') ?? el.getAttribute('href') ?? el.outerHTML}`;
+    const present = new Set([...document.head.children].map(identity));
+    for (const el of next.head.children) {
+      if (el.tagName !== 'TITLE' && !present.has(identity(el))) document.head.append(el.tagName === 'SCRIPT' ? revive(el) : el.cloneNode(true));
+    }
+    document.title = next.title;
+    const loaded = new Set([...document.scripts].map((s) => s.src).filter(Boolean));
+    const body = document.adoptNode(next.body);
+    for (const script of body.querySelectorAll('script')) {
+      if (!(script.src && loaded.has(script.src))) script.replaceWith(revive(script));
+    }
+    document.body.replaceWith(body);
+    if (push) history.pushState({ unscripted: true }, '', href);
+    const hash = new URL(href).hash;
+    if (hash && document.querySelector(hash)) document.querySelector(hash).scrollIntoView();
+    else if (push) window.scrollTo(0, 0);
+    tell({ kind: 'page', roots: roots() });
+    document.querySelectorAll('[u-lazy]').forEach((el) => lazy.observe(el));
+  }
+
+  /** A copy of a script that runs when it's added, as a parsed one wouldn't. */
+  function revive(script) {
+    const copy = document.createElement('script');
+    for (const attr of script.attributes) copy.setAttribute(attr.name, attr.value);
+    copy.textContent = script.textContent;
+    return copy;
+  }
+
+  /** Shows a failure over the page, as Livewire does. Click or Escape closes it. */
+  function failed(status, message) {
+    document.getElementById('unscripted-error')?.remove();
+    const overlay = document.createElement('div');
+    overlay.id = 'unscripted-error';
+    overlay.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;padding:4vh 4vw';
+    const box = document.createElement('pre');
+    box.style.cssText = 'background:#fff;color:#1f2328;max-width:48rem;max-height:80vh;overflow:auto;padding:1rem 1.25rem;border-radius:10px;white-space:pre-wrap;font:14px/1.5 ui-monospace,monospace';
+    box.textContent = `${status ? `${status}\n\n` : ''}${message}`;
+    overlay.append(box);
+    const close = () => {
+      overlay.remove();
+      document.removeEventListener('keydown', escape);
+    };
+    const escape = (event) => event.key === 'Escape' && close();
+    overlay.addEventListener('click', close);
+    document.addEventListener('keydown', escape);
+    document.body.append(overlay);
+  }
 
   // ---- The API --------------------------------------------------------------------------------
 
@@ -523,7 +744,13 @@
     boot(handler) {
       wasm = handler;
       setTimeout(() => early.splice(0).forEach((message) => wasm(JSON.stringify(message))));
-      if (!socket) connect();
+      if (TRANSPORT === 'socket') {
+        if (!socket) connect();
+      } else {
+        setInterval(pollChanges, POLL);
+      }
+      if (!history.state?.unscripted) history.replaceState({ ...history.state, unscripted: true }, '');
+      document.querySelectorAll('[u-lazy]').forEach((el) => lazy.observe(el));
       return JSON.stringify(roots());
     },
     render,
@@ -531,11 +758,21 @@
     call: serverCall,
     subscribe(json) {
       topics = JSON.parse(json);
-      if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ subscribe: topics }));
+      if (topics.push.length && TRANSPORT !== 'socket' && !warnedPush) {
+        warnedPush = true;
+        console.warn('[unscripted] a component listens with #[on(push = ...)], which needs Ui::new().socket(): use #[on(changed = ...)] to poll');
+      }
+      if (socket?.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ subscribe: [...new Set([...topics.push, ...topics.changed])] }));
+      }
+      if (TRANSPORT !== 'socket') pollChanges();
     },
     event(name, json) {
       window.dispatchEvent(new CustomEvent(name, { detail: JSON.parse(json) }));
     },
+    redirect: (href) => location.assign(href),
+    navigate: (href) => navigate(new URL(href, location.href).href, true),
+    failed,
     /** For your own scripts: `Unscripted.dispatch('saved', {id: 3})`. */
     dispatch: (name, payload = null) => tell({ kind: 'event', name, payload }),
     dispatchTo: (to, name, payload = null) => tell({ kind: 'event', to, name, payload }),

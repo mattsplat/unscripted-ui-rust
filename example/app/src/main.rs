@@ -8,7 +8,7 @@
 use std::process::ExitCode;
 use std::sync::atomic::Ordering;
 
-use components::{Chat, Counter, Stats, server};
+use components::{Chat, Counter, Lab, server};
 use laravel::prelude::*;
 use laravel::view::View;
 
@@ -20,18 +20,20 @@ async fn home() -> laravel::Result<View> {
     chat.messages = server::history("lobby");
     Ok(view("home", ())
         .with_html("counter", unscripted_ui::render(&counter)?)
-        .with_html("chat", unscripted_ui::render(&chat)?)
-        .with_html("stats", unscripted_ui::render(&Stats::default())?))
+        .with_html("chat", unscripted_ui::render(&chat)?))
 }
 
 fn main() -> ExitCode {
     Application::configure()
         .with_providers(|providers| {
-            providers.add(unscripted_ui::Ui::new());
+            // UNSCRIPTED_SOCKET=1 cargo run: one two-way socket; otherwise POSTs and polling.
+            let ui = unscripted_ui::Ui::new().poll(2000);
+            providers.add(if std::env::var("UNSCRIPTED_SOCKET").is_ok() { ui.socket() } else { ui });
         })
         .with_routing(|routing, _| {
             routing.web(|route| {
                 route.get("/", home);
+                route.get("/lab", unscripted_ui::page::<Lab>);
             });
         })
         .run()

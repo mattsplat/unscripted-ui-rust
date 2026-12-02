@@ -96,7 +96,21 @@ async fn the_first_render_carries_the_state(_app: Application) {
     );
 }
 
+fn with_socket() -> Application {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|providers| {
+            providers.add(unscripted_ui::Ui::new().socket());
+        })
+        .create()
+}
+
 #[laravel::test(app = create)]
+async fn without_the_socket_there_is_no_socket_route(app: Application) {
+    app.get("/unscripted/socket").await.assert_not_found();
+}
+
+#[laravel::test(app = with_socket)]
 async fn the_socket_refuses_other_sites(app: Application) {
     app.get("/unscripted/socket")
         .header("origin", "https://elsewhere.example")

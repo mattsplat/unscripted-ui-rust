@@ -1,0 +1,28 @@
+<section>
+    <h1>Lab</h1>
+    <div class="card" id="search"><h3>#[url] · updated hook</h3>
+        <input u-model="q" placeholder="Search fruit" autocomplete="off">
+        <ul>{% for fruit in results %}<li>{{ fruit }}</li>{% endfor %}</ul>
+    </div>
+    <div class="card" id="children"><h3>nested · #[reactive] · $parent · lazy with mount</h3>
+        <button u-on:click="bump">Bump</button> parent count {{ count }}
+        {{ component("badge", {"count": count, "label": "badge"}, key="badge") }}
+        {{ component("weather", {"city": "Lisbon"}, key="weather", lazy=true, placeholder="Loading weather…") }}
+    </div>
+    <form class="card" id="slow" u-on:submit.prevent="save_slowly"><h3>form locking</h3>
+        <input u-model="note" autocomplete="off"> <button>Save slowly</button> <span u-loading.delay="save_slowly">Saving…</span> {{ saved_note }}
+    </form>
+    <div class="card" id="stream"><h3>streaming</h3>
+        <button u-on:click="ask">Ask</button> <span u-stream="answer">{{ answer }}</span>
+    </div>
+    <div class="card" id="upload"><h3>uploads</h3>
+        <input type="file" u-model="photo"> <span u-loading="photo">Uploading…</span>
+        {% if photo %}<span>Chose {{ photo.name }} ({{ photo.size }} bytes)</span> <button u-on:click="keep">Store it</button>{% endif %}
+        {% if stored %}<span>Stored at {{ stored }}</span>{% endif %}
+    </div>
+    <div class="card" id="other"><h3>redirect · error panel · dispatch_to</h3>
+        <button u-on:click="go_home">Redirect home</button>
+        <button u-on:click="explode">Fail on the server</button>
+        <button u-on:click="poke">Poke the badge</button>
+    </div>
+</section>

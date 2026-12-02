@@ -8,13 +8,20 @@ use quote::{format_ident, quote};
 use syn::spanned::Spanned;
 use syn::{
     Data, DeriveInput, Fields, FnArg, ImplItem, ItemFn, ItemImpl, LitStr, Pat, ReturnType, Visibility,
-    parse_macro_input,
+    parse_macro_input, parse_quote,
 };
 
-/// `#[derive(Component)]` with `#[component(template = "templates/counter.html")]`: the
-/// template, relative to the crate's `Cargo.toml`, compiled into both builds. The component's
-/// name on the page is the struct's name in snake case, or `#[component(name = "...")]`.
-#[proc_macro_derive(Component, attributes(component))]
+/// `#[derive(Component)]` with `#[component(template = "templates/counter.html")]`.
+///
+/// - `template`: relative to the crate's `Cargo.toml`, compiled into both builds.
+/// - `name`: its name on the page and in `component("...")`; the struct's name in snake case
+///   unless given.
+/// - `layout`: the Laravel view `page::<C>` renders it in (`layouts.app` unless given), which
+///   outputs it with `{{ slot }}`.
+/// - `#[url]` on a field: kept in the address bar's query string, and read from it when the
+///   component mounts on the server.
+/// - `#[reactive]` on a field: a child takes its parent's new value for it on each render.
+#[proc_macro_derive(Component, attributes(component, url, reactive))]
 pub fn derive_component(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     match component(&input) {
@@ -26,14 +33,17 @@ pub fn derive_component(input: TokenStream) -> TokenStream {
 fn component(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let mut template: Option<LitStr> = None;
     let mut name: Option<LitStr> = None;
+    let mut layout = LitStr::new("layouts.app", input.ident.span());
     for attr in input.attrs.iter().filter(|attr| attr.path().is_ident("component")) {
         attr.parse_nested_meta(|meta| {
             if meta.path.is_ident("template") {
                 template = Some(meta.value()?.parse()?);
             } else if meta.path.is_ident("name") {
                 name = Some(meta.value()?.parse()?);
+            } else if meta.path.is_ident("layout") {
+                layout = meta.value()?.parse()?;
             } else {
-                return Err(meta.error("expected `template = \"...\"` or `name = \"...\"`"));
+                return Err(meta.error("expected `template`, `name` or `layout`"));
             }
             Ok(())
         })?;
@@ -44,8 +54,21 @@ fn component(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             "name the component's template, relative to Cargo.toml: #[component(template = \"templates/counter.html\")]",
         )
     })?;
-    if !matches!(&input.data, Data::Struct(data) if matches!(data.fields, Fields::Named(_))) {
+    let Data::Struct(data) = &input.data else {
         return Err(syn::Error::new(input.ident.span(), "a component is a struct with named fields"));
+    };
+    let Fields::Named(fields) = &data.fields else {
+        return Err(syn::Error::new(input.ident.span(), "a component is a struct with named fields"));
+    };
+    let (mut url, mut reactive) = (Vec::new(), Vec::new());
+    for field in &fields.named {
+        let field_name = field.ident.as_ref().unwrap().to_string();
+        if field.attrs.iter().any(|attr| attr.path().is_ident("url")) {
+            url.push(field_name.clone());
+        }
+        if field.attrs.iter().any(|attr| attr.path().is_ident("reactive")) {
+            reactive.push(field_name);
+        }
     }
     let name = name.map(|name| name.value()).unwrap_or_else(|| snake(&input.ident.to_string()));
     let ident = &input.ident;
@@ -54,6 +77,14 @@ fn component(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         impl #impl_generics ::unscripted_ui::Component for #ident #type_generics #where_clause {
             const NAME: &'static str = #name;
             const TEMPLATE: &'static str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/", #template));
+            const LAYOUT: &'static str = #layout;
+            const URL: &'static [&'static str] = &[#(#url),*];
+            const REACTIVE: &'static [&'static str] = &[#(#reactive),*];
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        ::unscripted_ui::__private::inventory::submit! {
+            ::unscripted_ui::__private::Kind::of::<#ident>()
         }
     })
 }
@@ -73,17 +104,22 @@ fn snake(name: &str) -> String {
     out
 }
 
-/// `#[actions]` on a component's `impl` block: its `pub fn`s and `pub async fn`s are actions,
-/// which the page calls by name (`u-on:click="increment"`), in the browser. Their arguments
-/// come from the page as JSON.
+/// `#[actions]` on a component's `impl` block.
 ///
-/// `#[on("saved")]` calls an action when a component on the page dispatches `saved`, and
-/// `#[on(push = "rooms.{room_id}")]` when the server publishes to that topic, with the payload
-/// as the action's argument. `{field}` is filled from the component's state.
+/// - Its `pub fn`s and `pub async fn`s are **actions**, which the page calls by name
+///   (`u-on:click="increment"`), in the browser. Their arguments come from the page as JSON.
+/// - `async fn mount(&mut self)` is a **hook** that runs **on the server**, before the first
+///   render (with `unscripted_ui::mount`, `page::<C>`, or a lazy child). It's left out of the
+///   browser build, so it may use server-only code.
+/// - `fn updated(&mut self, field: &str)`, or `async fn`, is a **hook** that runs in the
+///   browser after `u-model` changes a field.
+/// - `#[on("saved")]` calls an action when a component on the page dispatches `saved`;
+///   `#[on(changed = "todos")]` when the server says `todos` changed; `#[on(push = "rooms.{id}")]`
+///   with what the server publishes there. `{field}` is filled from the component's state.
 #[proc_macro_attribute]
 pub fn actions(_args: TokenStream, input: TokenStream) -> TokenStream {
     let mut item = parse_macro_input!(input as ItemImpl);
-    let listeners = match take_listeners(&mut item) {
+    let listeners = match prepare(&mut item) {
         Ok(listeners) => listeners,
         Err(error) => {
             let error = error.to_compile_error();
@@ -100,20 +136,27 @@ pub fn actions(_args: TokenStream, input: TokenStream) -> TokenStream {
 }
 
 struct Listener {
-    kind: &'static str,
+    kind: String,
     topic: LitStr,
     method: String,
 }
 
 fn is_action(method: &syn::ImplItemFn) -> bool {
-    matches!(method.vis, Visibility::Public(_)) && matches!(method.sig.inputs.first(), Some(FnArg::Receiver(_)))
+    matches!(method.vis, Visibility::Public(_))
+        && matches!(method.sig.inputs.first(), Some(FnArg::Receiver(_)))
+        && method.sig.ident != "mount"
+        && method.sig.ident != "updated"
 }
 
-/// Removes the `#[on(...)]` attributes, since `on` isn't a real attribute, and returns them.
-fn take_listeners(item: &mut ItemImpl) -> syn::Result<Vec<Listener>> {
+/// Removes the `#[on(...)]` attributes, since `on` isn't a real attribute, and keeps `mount` out
+/// of the browser build.
+fn prepare(item: &mut ItemImpl) -> syn::Result<Vec<Listener>> {
     let mut listeners = Vec::new();
     for impl_item in &mut item.items {
         let ImplItem::Fn(method) = impl_item else { continue };
+        if method.sig.ident == "mount" {
+            method.attrs.push(parse_quote!(#[cfg(not(target_arch = "wasm32"))]));
+        }
         let action = is_action(method);
         let mut kept = Vec::new();
         for attr in std::mem::take(&mut method.attrs) {
@@ -126,20 +169,21 @@ fn take_listeners(item: &mut ItemImpl) -> syn::Result<Vec<Listener>> {
             }
             let name = method.sig.ident.to_string();
             if let Ok(event) = attr.parse_args::<LitStr>() {
-                listeners.push(Listener { kind: "event", topic: event, method: name });
+                listeners.push(Listener { kind: "event".into(), topic: event, method: name });
                 continue;
             }
-            let mut topic = None;
+            let mut found = None;
             attr.parse_nested_meta(|meta| {
-                if meta.path.is_ident("push") {
-                    topic = Some(meta.value()?.parse()?);
+                let key = meta.path.get_ident().map(ToString::to_string).unwrap_or_default();
+                if key == "push" || key == "changed" {
+                    found = Some((key, meta.value()?.parse::<LitStr>()?));
                     Ok(())
                 } else {
-                    Err(meta.error("expected `push = \"topic\"`, or an event's name: #[on(\"saved\")]"))
+                    Err(meta.error("expected `push = \"topic\"`, `changed = \"topic\"`, or an event's name: #[on(\"saved\")]"))
                 }
             })?;
-            let topic = topic.ok_or_else(|| syn::Error::new(attr.span(), "#[on] needs an event or `push = \"topic\"`"))?;
-            listeners.push(Listener { kind: "push", topic, method: name });
+            let (kind, topic) = found.ok_or_else(|| syn::Error::new(attr.span(), "#[on] needs an event, `push` or `changed`"))?;
+            listeners.push(Listener { kind, topic, method: name });
         }
         method.attrs = kept;
     }
@@ -148,12 +192,32 @@ fn take_listeners(item: &mut ItemImpl) -> syn::Result<Vec<Listener>> {
 
 fn actions_impl(item: &ItemImpl, listeners: &[Listener]) -> syn::Result<proc_macro2::TokenStream> {
     let mut arms = Vec::new();
+    let mut mount = quote!(::std::result::Result::Ok(()));
     for impl_item in &item.items {
         let ImplItem::Fn(method) = impl_item else { continue };
+        let ident = &method.sig.ident;
+        let awaits = method.sig.asyncness.is_some();
+        if ident == "mount" {
+            if !awaits {
+                return Err(syn::Error::new(method.sig.span(), "`mount` is `async`: it runs on the server, and may load data"));
+            }
+            mount = quote!(::unscripted_ui::ActionResult::__into(__this.mount().await));
+            continue;
+        }
+        if ident == "updated" {
+            let run = if awaits { quote!(__this.updated(&__field).await) } else { quote!(__this.updated(&__field)) };
+            arms.push(quote! {
+                "$updated" => {
+                    let __field: ::std::string::String = ::unscripted_ui::__arg("updated", 0, __args.next().unwrap_or_default())?;
+                    let mut __this = __this.borrow_mut();
+                    ::unscripted_ui::ActionResult::__into(#run)
+                }
+            });
+            continue;
+        }
         if !is_action(method) {
             continue;
         }
-        let ident = &method.sig.ident;
         let name = ident.to_string();
         let mut reads = Vec::new();
         let mut passes = Vec::new();
@@ -169,11 +233,7 @@ fn actions_impl(item: &ItemImpl, listeners: &[Listener]) -> syn::Result<proc_mac
             });
             passes.push(quote!(#local));
         }
-        let run = if method.sig.asyncness.is_some() {
-            quote!(__this.#ident(#(#passes),*).await)
-        } else {
-            quote!(__this.#ident(#(#passes),*))
-        };
+        let run = if awaits { quote!(__this.#ident(#(#passes),*).await) } else { quote!(__this.#ident(#(#passes),*)) };
         arms.push(quote! {
             #name => {
                 #(#reads)*
@@ -192,7 +252,9 @@ fn actions_impl(item: &ItemImpl, listeners: &[Listener]) -> syn::Result<proc_mac
         impl #impl_generics ::unscripted_ui::Actions for #self_ty #where_clause {
             const LISTENERS: &'static [::unscripted_ui::Listener] = &[#(#listeners),*];
 
-            #[cfg(target_arch = "wasm32")]
+            // An action holds its component while it waits: that's what keeps a second action
+            // from starting on it, and why what comes meanwhile is queued.
+            #[allow(clippy::await_holding_refcell_ref)]
             fn __dispatch(
                 __this: ::std::rc::Rc<::std::cell::RefCell<Self>>,
                 __method: ::std::string::String,
@@ -207,6 +269,14 @@ fn actions_impl(item: &ItemImpl, listeners: &[Listener]) -> syn::Result<proc_mac
                     }
                 })
             }
+
+            #[cfg(not(target_arch = "wasm32"))]
+            fn __mount(
+                &mut self,
+            ) -> ::std::pin::Pin<::std::boxed::Box<dyn ::std::future::Future<Output = ::std::result::Result<(), ::unscripted_ui::ServerError>> + ::std::marker::Send + '_>> {
+                let __this = self;
+                ::std::boxed::Box::pin(async move { #mount })
+            }
         }
     })
 }
@@ -214,10 +284,10 @@ fn actions_impl(item: &ItemImpl, listeners: &[Listener]) -> syn::Result<proc_mac
 /// `#[server]` on an `async fn`: it runs on the server, and the browser calls it.
 ///
 /// On the server, the function is as written, and registered so the page can call it by name.
-/// In the browser build, its body is replaced by a call over the page's socket (or a `POST`
-/// when there's no socket), with the same signature. So its arguments and its `Ok` value must be
-/// serde types both builds have, and it returns `Result<T, ServerError>`. Put server-only `use`
-/// lines inside its body: the browser build never sees it.
+/// In the browser build, its body is replaced by a call to the server (over the socket, or a
+/// `POST`), with the same signature. So its arguments and its `Ok` value must be serde types both
+/// builds have, and it returns `Result<T, ServerError>`. Put server-only `use` lines inside its
+/// body: the browser build never sees it.
 #[proc_macro_attribute]
 pub fn server(_args: TokenStream, input: TokenStream) -> TokenStream {
     let item = parse_macro_input!(input as ItemFn);

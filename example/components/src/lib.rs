@@ -1,19 +1,19 @@
 //! The example's components. This crate is compiled twice: to wasm, where the actions run, and
-//! natively, where the `#[server]` functions run and the first page is rendered.
+//! natively, where the `#[server]` functions and `mount` hooks run and the first page is rendered.
 
 use serde::{Deserialize, Serialize};
-use unscripted_ui::{Component, ServerError, actions, server};
+use unscripted_ui::{Component, ServerError, Upload, actions, server};
 
-unscripted_ui::start!(Counter, Chat, Stats);
+unscripted_ui::start!(Counter, Chat, Stats, Lab, Badge, Weather);
 
-// ---- Counter: actions in the browser, a server call, and a push -------------------------------
+// ---- Counter: browser actions, a server call, `changed` and `publish` ------------------------
 
 #[derive(Serialize, Deserialize, Default, Component)]
 #[component(template = "templates/counter.html")]
 pub struct Counter {
     pub count: i64,
     pub saved: i64,
-    heard: Option<i64>,
+    live: Option<i64>,
     problem: Option<String>,
 }
 
@@ -38,10 +38,17 @@ impl Counter {
         }
     }
 
-    /// Every page hears what any page saved.
-    #[on(push = "counter")]
+    /// Another page saved: fetch the saved count. Works over polling and the socket.
+    #[on(changed = "counter")]
+    pub async fn reload(&mut self) -> Result<(), ServerError> {
+        self.saved = saved_count().await?;
+        Ok(())
+    }
+
+    /// The value itself, pushed: only with the socket.
+    #[on(push = "counter.live")]
     pub fn heard(&mut self, value: i64) {
-        self.heard = Some(value);
+        self.live = Some(value);
     }
 }
 
@@ -51,11 +58,17 @@ pub async fn save_count(count: i64) -> Result<i64, ServerError> {
         return Err(ServerError::new(422, "That's too far from zero to save."));
     }
     server::COUNT.store(count, std::sync::atomic::Ordering::Relaxed);
-    unscripted_ui::publish("counter", count);
+    unscripted_ui::changed_to_others("counter");
+    unscripted_ui::publish_to_others("counter.live", count);
     Ok(count)
 }
 
-// ---- Chat: server validation, pushes by room, and offline ------------------------------------
+#[server]
+pub async fn saved_count() -> Result<i64, ServerError> {
+    Ok(server::COUNT.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+// ---- Chat: validation, `changed` by room, offline, and a child that hears its event -----------
 
 #[derive(Serialize, Deserialize, Default, Clone)]
 pub struct Message {
@@ -78,10 +91,11 @@ pub struct Chat {
 impl Chat {
     pub async fn send(&mut self) -> Result<(), ServerError> {
         match post(self.room.clone(), self.name.clone(), self.draft.clone()).await {
-            Ok(()) => {
+            Ok(messages) => {
+                self.messages = messages;
                 self.draft.clear();
                 self.notice = None;
-                unscripted_ui::dispatch("message-sent", ());
+                unscripted_ui::dispatch_to::<Stats>("message-sent", ());
                 Ok(())
             }
             // Offline, the draft stays where it is: send it again when the page is back.
@@ -93,12 +107,10 @@ impl Chat {
         }
     }
 
-    /// Everyone in the room gets each message, this page included.
-    #[on(push = "rooms.{room}")]
-    pub fn received(&mut self, message: Message) {
-        if !self.messages.iter().any(|m| m.id == message.id) {
-            self.messages.push(message);
-        }
+    #[on(changed = "rooms.{room}")]
+    pub async fn reload(&mut self) -> Result<(), ServerError> {
+        self.messages = history(self.room.clone()).await?;
+        Ok(())
     }
 
     #[on("offline")]
@@ -113,7 +125,7 @@ impl Chat {
 }
 
 #[server]
-pub async fn post(room: String, name: String, text: String) -> Result<(), ServerError> {
+pub async fn post(room: String, name: String, text: String) -> Result<Vec<Message>, ServerError> {
     let text = text.trim().to_owned();
     if text.is_empty() {
         return Err(ServerError::invalid("draft", "Say something first."));
@@ -122,12 +134,15 @@ pub async fn post(room: String, name: String, text: String) -> Result<(), Server
         return Err(ServerError::invalid("draft", "Keep it under 200 characters."));
     }
     let name = if name.trim().is_empty() { "Someone".to_owned() } else { name.trim().chars().take(20).collect() };
-    let message = server::remember(&room, name, text);
-    unscripted_ui::publish(format!("rooms.{room}"), message);
-    Ok(())
+    server::remember(&room, name, text);
+    unscripted_ui::changed_to_others(format!("rooms.{room}"));
+    Ok(server::history(&room))
 }
 
-// ---- Stats: hears another component's event --------------------------------------------------
+#[server]
+pub async fn history(room: String) -> Result<Vec<Message>, ServerError> {
+    Ok(server::history(&room))
+}
 
 #[derive(Serialize, Deserialize, Default, Component)]
 #[component(template = "templates/stats.html")]
@@ -140,6 +155,149 @@ impl Stats {
     #[on("message-sent")]
     pub fn counted(&mut self) {
         self.sent += 1;
+    }
+}
+
+// ---- Lab: a full page with every other feature ------------------------------------------------
+
+const FRUIT: [&str; 6] = ["apple", "apricot", "banana", "cherry", "grape", "mango"];
+
+#[derive(Serialize, Deserialize, Default, Component)]
+#[component(template = "templates/lab.html", layout = "layouts.app")]
+pub struct Lab {
+    #[url]
+    pub q: String,
+    results: Vec<String>,
+    count: u32,
+    pub note: String,
+    saved_note: String,
+    answer: String,
+    pub photo: Option<Upload>,
+    stored: Option<String>,
+}
+
+#[actions]
+impl Lab {
+    /// On the server, before the first render: `q` has come from the address bar.
+    async fn mount(&mut self) {
+        self.search();
+    }
+
+    /// In the browser, after `u-model` changes a field.
+    fn updated(&mut self, field: &str) {
+        if field == "q" {
+            self.search();
+        }
+    }
+
+    pub fn bump(&mut self) {
+        self.count += 1;
+    }
+
+    pub async fn save_slowly(&mut self) -> Result<(), ServerError> {
+        self.saved_note = slow_echo(self.note.clone()).await?;
+        Ok(())
+    }
+
+    pub async fn ask(&mut self) -> Result<(), ServerError> {
+        self.answer = answer().await?;
+        Ok(())
+    }
+
+    pub async fn keep(&mut self) -> Result<(), ServerError> {
+        if let Some(photo) = self.photo.take() {
+            self.stored = Some(keep_upload(photo).await?);
+        }
+        Ok(())
+    }
+
+    pub fn go_home(&mut self) {
+        unscripted_ui::redirect("/");
+    }
+
+    pub async fn explode(&mut self) -> Result<(), ServerError> {
+        fail().await
+    }
+
+    pub fn poke(&mut self) {
+        unscripted_ui::dispatch_to::<Badge>("poke", ());
+    }
+}
+
+impl Lab {
+    fn search(&mut self) {
+        self.results = FRUIT.iter().filter(|f| f.contains(self.q.as_str())).map(|f| (*f).to_owned()).collect();
+    }
+}
+
+#[server]
+pub async fn slow_echo(note: String) -> Result<String, ServerError> {
+    tokio_sleep(700).await;
+    Ok(note)
+}
+
+#[server]
+pub async fn answer() -> Result<String, ServerError> {
+    let mut whole = String::new();
+    for word in ["Streaming ", "one ", "word ", "at ", "a ", "time."] {
+        unscripted_ui::stream("answer", word);
+        whole.push_str(word);
+        tokio_sleep(150).await;
+    }
+    Ok(whole)
+}
+
+#[server]
+pub async fn keep_upload(photo: Upload) -> Result<String, ServerError> {
+    let size = photo.verified_size()?;
+    let path = photo.store("photos").await?;
+    Ok(format!("{path} ({size} bytes)"))
+}
+
+#[server]
+pub async fn fail() -> Result<(), ServerError> {
+    Err(ServerError::new(500, "This fails on purpose."))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn tokio_sleep(ms: u64) {
+    server::sleep(ms).await;
+}
+
+#[derive(Serialize, Deserialize, Default, Component)]
+#[component(template = "templates/badge.html")]
+pub struct Badge {
+    #[reactive]
+    count: u32,
+    label: String,
+    pokes: u32,
+}
+
+#[actions]
+impl Badge {
+    pub fn relabel(&mut self) {
+        self.label = "relabelled".into();
+    }
+
+    #[on("poke")]
+    pub fn poked(&mut self) {
+        self.pokes += 1;
+    }
+}
+
+#[derive(Serialize, Deserialize, Default, Component)]
+#[component(template = "templates/weather.html")]
+pub struct Weather {
+    city: String,
+    forecast: String,
+}
+
+#[actions]
+impl Weather {
+    /// Slow on purpose, on the server: lazy loading is for components like this.
+    async fn mount(&mut self) {
+        server::sleep(400).await;
+        self.forecast = format!("sunny, {} letters of sunshine", self.city.len());
     }
 }
 
@@ -164,5 +322,9 @@ pub mod server {
 
     pub fn history(room: &str) -> Vec<Message> {
         ROOMS.lock().unwrap().get(room).cloned().unwrap_or_default()
+    }
+
+    pub async fn sleep(ms: u64) {
+        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
     }
 }

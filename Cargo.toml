@@ -24,6 +24,7 @@ laravel-rust = { version = "0.1.3", default-features = false, features = ["minij
 axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1", features = ["rt", "macros", "sync"] }
 inventory = "0.3"
+form_urlencoded = "1"
 tracing = "0.1"
 
 # The browser: the page's objects through @mtjncn/runtime.

@@ -7,6 +7,6 @@
         <button u-on:click="save">Save on the server</button>
         <span u-loading="save">Saving…</span>
     </p>
-    <p>Saved on the server: <b>{{ saved }}</b> · Heard from the server: <b>{{ heard if heard is not none else "nothing yet" }}</b></p>
+    <p>Saved on the server: <b>{{ saved }}</b> · Live from another page: <b>{{ live if live is not none else "nothing yet" }}</b></p>
     {% if problem %}<p class="error">{{ problem }}</p>{% endif %}
 </section>

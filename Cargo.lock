@@ -3376,6 +3376,7 @@ name = "unscripted-ui"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "form_urlencoded",
  "inventory",
  "laravel-rust",
  "minijinja",

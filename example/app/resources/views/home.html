@@ -1,26 +1,8 @@
-<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="utf-8">
-    <title>unscripted-ui: components in the browser</title>
-    <style>
-        :root { --accent: #e5533d; --line: #e5e7eb; --muted: #6b7280; }
-        body { font: 15px/1.55 system-ui, sans-serif; color: #1f2328; background: #f7f7f8; max-width: 34rem; margin: 2rem auto; padding: 0 1rem; }
-        .card { background: #fff; border: 1px solid var(--line); border-radius: 12px; padding: .9rem 1.1rem; margin: .8rem 0; }
-        h2 { font-size: 1.05rem; margin: 0 0 .5rem; }
-        .count { font-size: 2.6rem; font-weight: 700; margin: 0; }
-        button { font: inherit; padding: .35rem .8rem; border-radius: 8px; border: 1px solid #d1d5db; background: #fff; cursor: pointer; }
-        form button { background: var(--accent); border-color: var(--accent); color: #fff; }
-        input { font: inherit; padding: .35rem .55rem; border: 1px solid #d1d5db; border-radius: 8px; }
-        ul { padding-left: 1.1rem; margin: .4rem 0 .7rem; }
-        .muted, small { color: var(--muted); font-weight: 400; }
-        .error { color: #c62828; }
-    </style>
-</head>
-<body>
+{% extends "layouts.app" %}
+
+{% block title %}Home{% endblock %}
+
+{% block content %}
     {{ counter }}
     {{ chat }}
-    {{ stats }}
-    {{ unscripted_scripts("/app.wasm") }}
-</body>
-</html>
+{% endblock %}
