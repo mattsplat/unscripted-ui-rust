@@ -16,7 +16,7 @@ exclude = ["spike", "example"]
 unscripted-ui-macros = { path = "macros", version = "0.1.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-minijinja = { version = "2", default-features = false, features = ["serde", "builtins"] }
+minijinja = { version = "2", default-features = false, features = ["serde", "builtins", "macros"] }
 
 # The server: Laravel for Rust, the socket, and the registry of #[server] functions.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

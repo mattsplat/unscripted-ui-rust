@@ -773,8 +773,12 @@
     redirect: (href) => location.assign(href),
     navigate: (href) => navigate(new URL(href, location.href).href, true),
     failed,
-    /** For your own scripts: `Unscripted.dispatch('saved', {id: 3})`. */
-    dispatch: (name, payload = null) => tell({ kind: 'event', name, payload }),
-    dispatchTo: (to, name, payload = null) => tell({ kind: 'event', to, name, payload }),
+    /**
+     * For your own scripts: `Unscripted.dispatch('saved', {id: 3})` reaches the components that
+     * listen with `#[on("saved")]`. It isn't fired back on `window`, so a page can forward its
+     * own events (`addEventListener('x', (e) => Unscripted.dispatch('x', e.detail))`) safely.
+     */
+    dispatch: (name, payload = null) => tell({ kind: 'event', name, payload, from: 'page' }),
+    dispatchTo: (to, name, payload = null) => tell({ kind: 'event', to, name, payload, from: 'page' }),
   };
 })();

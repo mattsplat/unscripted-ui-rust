@@ -229,7 +229,8 @@ fn heard(text: &str) {
                 enqueue(&instance, Event::Set(message["path"].as_str().unwrap_or_default().to_owned(), message["value"].clone()));
             }
         }
-        "event" => deliver(message["name"].as_str().unwrap_or_default(), message["payload"].clone(), message["to"].as_str()),
+        // From the page's own JS (`Unscripted.dispatch`), it isn't fired back on `window`.
+        "event" => deliver(message["name"].as_str().unwrap_or_default(), message["payload"].clone(), message["to"].as_str(), message["from"] != "page"),
         "reply" => settle(message["id"].as_u64().unwrap_or_default(), &message),
         "push" => {
             let topic_name = message["topic"].as_str().unwrap_or_default().to_owned();
@@ -248,7 +249,7 @@ fn heard(text: &str) {
             INSTANCES.with(|i| i.borrow_mut().clear());
             mount_roots(&message["roots"].to_string());
         }
-        state @ ("online" | "offline") => deliver(state, Json::Null, None),
+        state @ ("online" | "offline") => deliver(state, Json::Null, None, true),
         _ => {}
     }
 }
@@ -269,9 +270,11 @@ fn listening(kind: &str, matches: impl Fn(&str, &Json) -> bool) -> Vec<(Rc<Insta
 }
 
 /// Sends an event to every listening component on the page (only those named `to`, if set),
-/// and to the page as a `window` `CustomEvent`.
-fn deliver(name: &str, payload: Json, to: Option<&str>) {
-    let _ = ui().call("event", &[name.into(), payload.to_string().into()]);
+/// and, with `echo`, to the page as a `window` `CustomEvent`.
+fn deliver(name: &str, payload: Json, to: Option<&str>, echo: bool) {
+    if echo {
+        let _ = ui().call("event", &[name.into(), payload.to_string().into()]);
+    }
     for (instance, listener) in listening("event", |pattern, _| pattern == name) {
         if to.is_some_and(|to| instance.name != to) {
             continue;
@@ -284,12 +287,12 @@ fn deliver(name: &str, payload: Json, to: Option<&str>) {
 /// Dispatches an event from an action: every component on the page that listens with
 /// `#[on("name")]` runs that action with `payload`, and the page gets a `window` `CustomEvent`.
 pub fn dispatch(name: &str, payload: impl Serialize) {
-    deliver(name, serde_json::to_value(payload).unwrap_or(Json::Null), None);
+    deliver(name, serde_json::to_value(payload).unwrap_or(Json::Null), None, true);
 }
 
 /// [`dispatch`] to components of type `C` only.
 pub fn dispatch_to<C: Component>(name: &str, payload: impl Serialize) {
-    deliver(name, serde_json::to_value(payload).unwrap_or(Json::Null), Some(C::NAME));
+    deliver(name, serde_json::to_value(payload).unwrap_or(Json::Null), Some(C::NAME), true);
 }
 
 /// Sends the browser to `url`.
