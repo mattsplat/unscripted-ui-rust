@@ -11,8 +11,9 @@ keeps it running as people move between your pages, so later pages are interacti
 ```
 
 A `u-navigate` link fetches the next page and swaps its `<body>` in, without reloading the
-wasm, `ui.js` or the runtime. The old page's components are dropped, the new page's are started
-from the state the server rendered into them, and back and forward work.
+wasm, `ui.js` or the runtime. The old page's components are dropped (except ones in a
+[`u-persist`](#keeping-an-element) element), the new page's are started from the state the
+server rendered into them, and back and forward work.
 
 ## What happens on a click
 
@@ -22,8 +23,9 @@ from the state the server rendered into them, and back and forward work.
 2. If the answer isn't HTML, or the request fails (offline, for one), the browser goes to the
    URL the ordinary way, with a full load.
 3. The new `<body>` replaces the old one. Elements in the new `<head>` that the page doesn't have
-   yet are added, and the title follows. Nothing is removed from the `<head>`, so styles from
-   earlier pages stay.
+   yet are added, and the title follows. The old page's `<style>` and `<link rel="stylesheet">`
+   elements that the new page doesn't have are removed; ones a script added are left, and so
+   are scripts.
 4. Scripts in the new body run, except ones whose `src` is already loaded: `ui.js` and the wasm
    aren't started twice. Inline scripts do run again on each visit, so a listener an inline
    script adds to `window` is added again each time.
@@ -65,10 +67,9 @@ pub async fn save(&mut self) -> Result<(), ServerError> {
 `unscripted_ui::redirect(url)` sends the browser to the URL with a full page load, which
 starts the wasm again. Use `navigate` to keep it running.
 
-Both work in **actions**, which run in the browser. Called inside a `#[server]` function they do
-nothing for the page (on the server they're only recorded, for [tests](testing.md)). To go
-somewhere after a server call, return what the action needs, such as the new id, and redirect
-from the action.
+Both work in **actions**, which run in the browser, at once, and in **`#[server]` functions**,
+where they go back with the answer and the page follows them when it arrives, as Livewire's
+`$this->redirect()` does. If both are called, the last one counts.
 
 ## Keeping an element
 
@@ -84,6 +85,5 @@ An element with `u-persist="name"` is moved, as it is, into the next page in pla
 page's element with the same `u-persist` name. The audio keeps playing, and what was typed in
 the input stays. If the next page has no element with that name, it's dropped.
 
-`u-persist` is for plain elements. A component inside one stops responding after the page
-changes: the new page's components start from scratch, and one that was carried over isn't
-started again.
+A component inside a `u-persist` element keeps running across the change, with its state as it
+was, while the new page's other components start from what the server rendered.

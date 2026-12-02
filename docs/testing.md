@@ -60,8 +60,10 @@ function builds it, as in your `main`, with `.for_testing(...)`.
 `todos.set("draft", "Milk").await.call("add", json!([])).await;`.
 
 After each `set` or `call`, field errors from a failed action are kept for `error("field")` in
-the template, as in the browser, and any other error is kept for `failure()`. A component
-without an `updated` hook is fine: `set` just sets.
+the template, as in the browser, and any other error is kept for `failure()`. `set` clears the
+field's own errors and calls `updated` with its path, such as `"form.email"`; other fields'
+errors stay unless the hook fails with its own. A component without an `updated` hook is fine:
+`set` just sets.
 
 ```rust
 todos.call("remove", json!([42])).await;
@@ -95,8 +97,8 @@ The test runs the component's actions natively, in the server build, so:
   round-trip through serde won't fail here as it would in the browser.
 - **`unscripted_ui::request()` is a plain `GET /`,** with no session or user. A server function
   that needs a logged-in user sees a guest.
-- **`dispatch`, `dispatch_to`, `redirect` and `navigate` are recorded** for the asserts, and no
-  other component hears the event. Test listeners by calling their action: `call("reload", ...)`.
+- **`dispatch`, `dispatch_to`, `redirect` and `navigate` are recorded** for the asserts, from
+  the action and from the server functions it calls, and no other component hears the event. Test listeners by calling their action: `call("reload", ...)`.
 - **`changed` and `publish` do what they'd do on the server,** with no pages to reach.
   `stream` does nothing.
 - **There's no page:** no `ui.js`, no morphing, no `u-loading`, no socket. Test what the page does
@@ -161,10 +163,10 @@ The repository's `tests/` folder has two files worth copying from:
 
 - `tests/server.rs`: server functions answering `POST`s, validation errors by field, Laravel
   errors keeping their status, bad arguments, `request()`, the first render's HTML and escaping,
-  and the socket refusing another origin.
+  the socket refusing another origin, and `on_disconnect` over a real socket.
 - `tests/features.rs`: a page from `page::<C>` with `#[url]` and children, a lazy child mounting
-  through the server, polling with private topics, streamed text in a `POST`'s answer, uploads,
-  and the `testing` helper.
+  through the server with its token, polling with private topics, streamed text in a `POST`'s
+  answer, uploads, and the `testing` helper.
 
 Run them with `cargo test` from the repository's root. The browser side has no automated tests
 yet: it's tested by hand in Chromium, through the example.

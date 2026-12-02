@@ -118,9 +118,11 @@ them. Then:
 **Polling.** Every 5 seconds (`Ui::new().poll(2000)` for 2), a page with `changed` listeners
 sends `POST /unscripted/changes` with each topic and the version it last saw. The server keeps a
 counter per topic, which `changed` adds one to, and answers with the current ones. Where a
-version moved, the page's listeners run. A page doesn't poll while its tab is hidden, and the
-first poll for a topic only learns its version. The counters are kept in memory, so after a
-restart the topics that had changed look different to open pages, and their listeners run once.
+version moved, the page's listeners run. A page doesn't poll while its tab is hidden. The page
+also carries how far the counters had got when it was rendered, so its first poll for a topic
+runs the listeners if the topic changed since then: a change between the render and the first
+poll isn't missed. The counters are kept in memory, so after a restart the topics that had
+changed look different to open pages, and their listeners run once.
 
 **The socket.** The page sends its topics up the socket, and the server pushes each `changed`
 and `publish` to the sockets listening to that topic.

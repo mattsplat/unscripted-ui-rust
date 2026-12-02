@@ -22,6 +22,9 @@
   const me = document.currentScript;
   const TRANSPORT = me?.dataset.transport ?? 'http';
   const POLL = Number(me?.dataset.poll ?? 5000);
+  // How far topics' versions had got when the page was rendered: a topic's first poll compares
+  // against it, so a change made since isn't missed.
+  let since = Number(me?.dataset.since ?? 0);
   const EVENTS = ['click', 'dblclick', 'submit', 'input', 'change', 'keydown', 'keyup', 'focusin', 'focusout'];
   const WINDOW_EVENTS = [...EVENTS, 'resize', 'scroll'];
   const ALIASES = { focusin: 'focus', focusout: 'blur' };
@@ -34,7 +37,7 @@
   const style = document.createElement('style');
   style.textContent = [
     '[u-loading]:not([u-loading-active]),[u-loading\\.delay]:not([u-loading-active])',
-    '[u-loading\\.remove][u-loading-active],[u-loading\\.remove\\.delay][u-loading-active]',
+    '[u-loading\\.remove][u-loading-active],[u-loading\\.remove\\.delay][u-loading-active],[u-loading\\.delay\\.remove][u-loading-active]',
     'html:not([u-is-offline]) [u-offline]',
     'html[u-is-offline] [u-online]',
   ].map((selector) => `${selector}{display:none!important}`).join('') +
@@ -46,22 +49,84 @@
   let wasm = null;
   /** What happened before the wasm started: sent once it has. */
   const early = [];
-  const tell = (message) => (wasm ? wasm(JSON.stringify(message)) : early.push(message));
+  /** Messages on their way to the wasm, in order: one may wait for a paint first (see `call`). */
+  const outbox = [];
+  let flushing = false;
+  /** How many times the wasm has called `busy`, and the components it has busy, by id. */
+  const busyCalls = new Map();
+  const running = new Set();
+
+  /**
+   * Tells the wasm. With `loading`, the name of an action or field the component has a
+   * `u-loading` for, that's shown first, and the message goes once the browser has painted it:
+   * the wasm runs on the page's thread, so nothing paints while it works.
+   */
+  function tell(message, loading = null) {
+    if (!wasm || early.length) return early.push(message);
+    outbox.push({ message, loading });
+    if (!flushing) flush();
+  }
+
+  function flush() {
+    flushing = true;
+    while (outbox.length) {
+      const next = outbox[0];
+      // A message sent before this one may have made the component busy: then this waits its turn.
+      if (next.loading && !next.shown && running.has(next.message.root)) next.loading = null;
+      if (next.loading && !next.shown) {
+        next.shown = true;
+        busy(next.message.root, next.loading, true);
+        afterPaint(flush);
+        return;
+      }
+      outbox.shift();
+      const before = busyCalls.get(next.message.root);
+      try {
+        wasm(JSON.stringify(next.message));
+      } catch (error) {
+        console.error(error);
+      }
+      // The wasm didn't start it, as for `$refresh`: hide what was shown for it.
+      if (next.loading && busyCalls.get(next.message.root) === before) busy(next.message.root, next.loading, false);
+    }
+    flushing = false;
+  }
+
+  /** Runs `fn` just after the browser's next paint: a frame callback runs just before it. */
+  function afterPaint(fn) {
+    let done = false;
+    const once = () => {
+      if (done) return;
+      done = true;
+      fn();
+    };
+    requestAnimationFrame(() => setTimeout(once));
+    // A hidden tab doesn't paint.
+    setTimeout(once, 1000);
+  }
 
   const rootOf = (el) => el.closest('[u-component]');
-  const idOf = (root) => root.getAttribute('u-id');
+  let nextId = 1;
+  /** A component element's id, given when it's first needed: a click before the wasm starts needs one. */
+  const idOf = (root) => {
+    if (!root.hasAttribute('u-id')) root.setAttribute('u-id', `u${nextId++}`);
+    return root.getAttribute('u-id');
+  };
   /** The root's own elements: not ones inside a component it holds. */
   const own = (root) => [root, ...root.querySelectorAll('*')].filter((el) => rootOf(el) === root);
   const attributes = (el, name) =>
     [...el.attributes].filter((a) => a.name === name || a.name.startsWith(`${name}.`))
       .map((a) => ({ name: a.name, value: a.value, modifiers: a.name.split('.').slice(1) }));
 
-  let nextId = 1;
-  /** Gives each component on the page an id, and lists the ones not yet given to the wasm. */
+  /** Component elements the wasm has: given to it by `roots`, or rendered by it. */
+  const given = new WeakSet();
+
+  /** Lists the components on the page not yet given to the wasm, each with its id. */
   function roots(within = document) {
     const found = [];
-    for (const root of within.querySelectorAll('[u-component]:not([u-id])')) {
-      root.setAttribute('u-id', `u${nextId++}`);
+    for (const root of within.querySelectorAll('[u-component]')) {
+      if (given.has(root)) continue;
+      given.add(root);
       let data = null;
       try {
         data = JSON.parse(root.getAttribute('u-data') || 'null');
@@ -108,7 +173,7 @@
     const confirm = el.getAttribute('u-confirm');
     if (confirm !== null && !window.confirm(confirm)) return 'stop';
     // A submitted form is locked while its action runs: see `busy`.
-    if (event.type === 'submit') root.unscriptedForm = event.target.closest('form');
+    if (event.type === 'submit') root.unscriptedForm = { form: event.target.closest('form'), method: parse(attr.value).method };
     call(root, attr.value);
     if (attr.modifiers.includes('stop')) {
       event.stopPropagation();
@@ -206,7 +271,22 @@
       if (!parent) return console.error(`[unscripted] ${expression}: this component has no parent`);
       return call(parent, `${method.slice(8)}(${JSON.stringify(args).slice(1, -1)})`);
     }
-    tell({ kind: 'call', root: idOf(root), method, args });
+    tell({ kind: 'call', root: idOf(root), method, args }, method !== '$refresh' && loads(root, method) ? method : null);
+  }
+
+  /** Whether a `u-loading`'s value (`save` or `save, publish`) names this action or field. */
+  const names = (value, name) => value.split(',').some((n) => n.trim() === name);
+
+  /**
+   * Whether the component has a `u-loading` that names this action or field and shows (or hides)
+   * at once, and isn't busy with another action: then `tell` shows it before the wasm starts.
+   */
+  function loads(root, name) {
+    if (!wasm || running.has(idOf(root))) return false;
+    return own(root).some((el) => {
+      const attr = attributes(el, 'u-loading')[0];
+      return attr && !attr.modifiers.includes('delay') && names(attr.value, name);
+    });
   }
 
   // ---- u-model --------------------------------------------------------------------------------
@@ -228,7 +308,9 @@
     if (type === 'input' && (toggles || lazy)) return;
     if (type === 'change' && !toggles && !lazy) return;
     root.unscriptedSets = (root.unscriptedSets ?? 0) + 1;
-    tell({ kind: 'set', root: idOf(root), path, value: read(el, root, path, modifiers) });
+    // `u-loading="field"` shows while the `updated` hook runs for it.
+    const field = path.split('.')[0];
+    tell({ kind: 'set', root: idOf(root), path, value: read(el, root, path, modifiers) }, loads(root, field) ? field : null);
   }
 
   function read(el, root, path, modifiers) {
@@ -249,7 +331,15 @@
 
   /** Each root's state, as the wasm last rendered it. */
   const states = new WeakMap();
-  const state = (root) => states.get(root) ?? {};
+  const state = (root) => {
+    if (states.has(root)) return states.get(root);
+    // Before the wasm has rendered it: the state the server rendered.
+    try {
+      return JSON.parse(root.getAttribute('u-data') || '{}') ?? {};
+    } catch {
+      return {};
+    }
+  };
   const get = (object, path) => path.split('.').reduce((v, key) => (v == null ? v : v[key]), object);
 
   /**
@@ -266,8 +356,42 @@
       else if (el.type === 'radio') el.checked = String(value) === el.value;
       else if (el.tagName === 'SELECT' && el.multiple) {
         for (const option of el.options) option.selected = (value ?? []).map(String).includes(option.value);
-      } else if (el.value !== String(value ?? '')) el.value = value ?? '';
+      } else if (el === document.activeElement && JSON.stringify(read(el, root, bound.value, bound.modifiers)) === JSON.stringify(value ?? null)) {
+        // What's typed already means this value, as `4.` does for `u-model.number`: leave it be.
+      } else if (el.value !== String(value ?? '')) setValue(el, String(value ?? ''));
     }
+  }
+
+  /**
+   * Sets a field's text. In the focused field, the caret and selection stay with the text around
+   * them, judged by what the old and new text have in common at each end, and so does its scroll.
+   */
+  function setValue(el, value) {
+    if (el !== document.activeElement) {
+      el.value = value;
+      return;
+    }
+    const old = el.value;
+    const { scrollTop, scrollLeft } = el;
+    let start = null, end = null, direction = 'none';
+    try {
+      ({ selectionStart: start, selectionEnd: end, selectionDirection: direction } = el);
+    } catch {}
+    el.value = value;
+    if (start !== null && end !== null) {
+      const most = Math.min(old.length, value.length);
+      let prefix = 0;
+      while (prefix < most && old[prefix] === value[prefix]) prefix++;
+      let suffix = 0;
+      while (suffix < most - prefix && old[old.length - 1 - suffix] === value[value.length - 1 - suffix]) suffix++;
+      // Before the change: where it was. After it: moved by it. In it: at the end of the new text.
+      const moved = (at) => (at <= prefix ? at : at >= old.length - suffix ? at + value.length - old.length : value.length - suffix);
+      try {
+        el.setSelectionRange(moved(start), moved(end), direction);
+      } catch {}
+    }
+    el.scrollTop = scrollTop;
+    el.scrollLeft = scrollLeft;
   }
 
   // ---- What the wasm calls ------------------------------------------------------------------
@@ -278,11 +402,15 @@
 
   /** Morphs in a component the wasm rendered, then starts what's new in it. */
   function render(id, html, json, sets) {
-    const root = byId(id);
-    if (!root) return;
+    const before = byId(id);
+    if (!before) return;
     const template = document.createElement('template');
     template.innerHTML = html.trim();
-    morph(root, template.content.firstElementChild);
+    morph(before, template.content.firstElementChild);
+    // The morph replaces an element whose tag changed, such as a lazy child's `<div>` placeholder.
+    const root = before.isConnected ? before : byId(id);
+    if (!root) return;
+    given.add(root);
     try {
       states.set(root, JSON.parse(json));
     } catch {}
@@ -301,8 +429,7 @@
     for (const el of own(root)) {
       const attr = attributes(el, 'u-loading')[0];
       if (!attr) continue;
-      const target = attr.value;
-      const active = on && (!target || target.split(',').some((t) => t.trim() === method));
+      const active = on && (!attr.value.trim() || names(attr.value, method));
       clearTimeout(el.unscriptedDelay);
       if (active && attr.modifiers.includes('delay')) {
         el.unscriptedDelay = setTimeout(() => el.toggleAttribute('u-loading-active', true), LOADING_DELAY);
@@ -311,8 +438,8 @@
       }
     }
     root.toggleAttribute('u-busy', on);
-    if (on && root.unscriptedForm) {
-      root.unscriptedUnlock = lock(root.unscriptedForm);
+    if (on && root.unscriptedForm?.method === method) {
+      root.unscriptedUnlock = lock(root.unscriptedForm.form);
       root.unscriptedForm = null;
     } else if (!on && root.unscriptedUnlock) {
       root.unscriptedUnlock();
@@ -320,14 +447,23 @@
     }
   }
 
-  /** Disables a form's buttons and makes its fields read-only; returns what puts them back. */
+  /** The inputs `readOnly` works on: the others are disabled instead. */
+  const TYPED = /^(text|search|url|tel|email|password|number|date|month|week|time|datetime-local)$/;
+
+  /**
+   * Makes a form's text fields read-only and disables the rest (buttons, checkboxes, radios,
+   * selects); returns what undoes exactly that, leaving what the page had disabled as it was.
+   */
   function lock(form) {
-    const saved = [...form.elements].map((el) => [el, el.disabled, el.readOnly]);
+    const changed = [];
     for (const el of form.elements) {
-      if (el.tagName === 'BUTTON' || el.type === 'submit') el.disabled = true;
-      else if ('readOnly' in el) el.readOnly = true;
+      if (!['INPUT', 'SELECT', 'TEXTAREA', 'BUTTON'].includes(el.tagName) || el.type === 'hidden' || el.disabled) continue;
+      const property = el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && TYPED.test(el.type)) ? 'readOnly' : 'disabled';
+      if (el[property]) continue;
+      el[property] = true;
+      changed.push([el, property]);
     }
-    return () => saved.forEach(([el, disabled, readOnly]) => Object.assign(el, { disabled, readOnly }));
+    return () => changed.forEach(([el, property]) => (el[property] = false));
   }
 
   // ---- Morph ----------------------------------------------------------------------------------
@@ -533,7 +669,7 @@
       for (const [topic, version] of Object.entries(now)) {
         const seen = versions.get(topic);
         versions.set(topic, version);
-        if (seen !== undefined && seen !== version) tell({ kind: 'changed', topic });
+        if (seen === undefined ? version > since : seen !== version) tell({ kind: 'changed', topic });
       }
     } catch {
       online(false);
@@ -638,7 +774,11 @@
       lazy.unobserve(el);
       if (!el.hasAttribute('u-id')) el.setAttribute('u-id', `u${nextId++}`);
       const parent = el.getAttribute('u-parent') ?? (el.parentElement?.closest('[u-component]') && idOf(el.parentElement.closest('[u-component]')));
-      tell({ kind: 'lazy', root: idOf(el), name: el.getAttribute('u-lazy'), props: el.getAttribute('u-props'), parent, key: el.getAttribute('u-child') });
+      tell({
+        kind: 'lazy', root: idOf(el), name: el.getAttribute('u-lazy'), props: el.getAttribute('u-props'), parent, key: el.getAttribute('u-child'),
+        // The page's query string, for `#[url]` fields.
+        query: location.search,
+      });
     }
   });
 
@@ -672,6 +812,10 @@
     if (event.state?.unscripted) navigate(location.href, false);
   });
 
+  const isStyle = (el) => el.tagName === 'STYLE' || (el.tagName === 'LINK' && /(^|\s)stylesheet(\s|$)/i.test(el.rel));
+  /** The `<head>` styles that came with a page, which navigating swaps: not ones a script added. */
+  const pageStyles = new WeakSet();
+
   /** Swaps in the next page's body, keeping `u-persist` elements, and starts its components. */
   async function navigate(href, push = true) {
     let html;
@@ -685,14 +829,21 @@
       return;
     }
     const next = new DOMParser().parseFromString(html, 'text/html');
+    since = Number(next.querySelector('script[data-since]')?.dataset.since ?? since);
     for (const el of document.querySelectorAll('[u-persist]')) {
       const twin = next.querySelector(`[u-persist="${CSS.escape(el.getAttribute('u-persist'))}"]`);
       if (twin) twin.replaceWith(el);
     }
     const identity = (el) => `${el.tagName}|${el.getAttribute('src') ?? el.getAttribute('href') ?? el.outerHTML}`;
     const present = new Set([...document.head.children].map(identity));
+    const wanted = new Set([...next.head.children].map(identity));
+    // The old page's styles that the new one doesn't have go once its body is in.
+    const stale = [...document.head.children].filter((el) => pageStyles.has(el) && !wanted.has(identity(el)));
     for (const el of next.head.children) {
-      if (el.tagName !== 'TITLE' && !present.has(identity(el))) document.head.append(el.tagName === 'SCRIPT' ? revive(el) : el.cloneNode(true));
+      if (el.tagName === 'TITLE' || present.has(identity(el))) continue;
+      const added = el.tagName === 'SCRIPT' ? revive(el) : el.cloneNode(true);
+      if (isStyle(added)) pageStyles.add(added);
+      document.head.append(added);
     }
     document.title = next.title;
     const loaded = new Set([...document.scripts].map((s) => s.src).filter(Boolean));
@@ -701,11 +852,14 @@
       if (!(script.src && loaded.has(script.src))) script.replaceWith(revive(script));
     }
     document.body.replaceWith(body);
+    stale.forEach((el) => el.remove());
     if (push) history.pushState({ unscripted: true }, '', href);
     const hash = new URL(href).hash;
     if (hash && document.querySelector(hash)) document.querySelector(hash).scrollIntoView();
     else if (push) window.scrollTo(0, 0);
-    tell({ kind: 'page', roots: roots() });
+    // Components carried over in a `u-persist` element keep running, as they are.
+    const kept = [...document.querySelectorAll('[u-component][u-id]')].filter((el) => given.has(el)).map(idOf);
+    tell({ kind: 'page', kept, roots: roots() });
     document.querySelectorAll('[u-lazy]').forEach((el) => lazy.observe(el));
   }
 
@@ -743,7 +897,8 @@
     /** The wasm starts: it gets the page's components, and what happened meanwhile. */
     boot(handler) {
       wasm = handler;
-      setTimeout(() => early.splice(0).forEach((message) => wasm(JSON.stringify(message))));
+      setTimeout(() => early.splice(0).forEach((message) => tell(message)));
+      for (const el of document.head.children) if (isStyle(el) && el !== style) pageStyles.add(el);
       if (TRANSPORT === 'socket') {
         if (!socket) connect();
       } else {
@@ -754,7 +909,12 @@
       return JSON.stringify(roots());
     },
     render,
-    busy,
+    busy(id, method, on) {
+      busyCalls.set(id, (busyCalls.get(id) ?? 0) + 1);
+      if (on) running.add(id);
+      else running.delete(id);
+      busy(id, method, on);
+    },
     call: serverCall,
     subscribe(json) {
       topics = JSON.parse(json);

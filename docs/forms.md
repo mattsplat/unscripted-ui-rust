@@ -41,10 +41,10 @@ they change.
 | `u-model.number` | A number: `"4.5"` becomes `4.5`, and an empty input `null`, so use an `Option` |
 | `u-model.boolean` | A bool: `"true"` and `"1"` are true, anything else false |
 
-Modifiers combine: `u-model.lazy.number`. On a text input, use `.number` with `.lazy`: the input
-is rewritten to the parsed number as you type, so `4.` becomes `4` before you can type the `5`.
-It suits ranges and selects as it is. For free text that should be a number, bind a `String` and
-check it, so `abc` gets a message rather than being refused.
+Modifiers combine: `u-model.lazy.number`. While you type in a `.number` input, what you've typed
+is left as it is while it means the field's value, so `4.` stays `4.` until you type the `5`.
+For free text that should be a number, bind a `String` and check it, so `abc` gets a message
+rather than being refused.
 
 There's no `.debounce`: a write costs no request. To call the server as someone types, as a live
 search does, call it from the [`updated` hook](lifecycle-hooks.md#updated), with `.lazy` if once
@@ -100,15 +100,15 @@ the action reads them from `self`.
 
 ## Locked while busy
 
-While an action started by a form's `submit` runs, the form's buttons are disabled and its
-fields made read-only, so it can't be sent twice or changed halfway. They're put back as they
-were when the action ends.
+While an action started by a form's `submit` runs, the form's text fields are made read-only
+and its buttons, checkboxes, radios and selects disabled, so it can't be sent twice or changed
+halfway. They're put back as they were when the action ends: a field the page had disabled stays
+disabled.
 
 - Only a `submit` locks a form. A `u-on:click` on a button doesn't.
-- `readonly` doesn't stop checkboxes, radios and selects: they can still be changed. Their
-  changes wait until the action ends, as everything else for the component does.
 - An action that doesn't wait on the server finishes before the browser paints, so its lock is
-  never seen.
+  never seen, unless a `u-loading` names it (see
+  [Loading states](loading-states.md#work-in-the-browser-that-takes-a-while)).
 
 ## Validation in the browser
 
@@ -214,16 +214,19 @@ become a `422` with their field errors too, named as Laravel names them.
 ```
 
 `error("field")` is the field's first message, or nothing. Every message is in `errors`, a map
-the template also gets: `{% for message in errors["form.email"] %}`. A field of your own called
-`errors` is hidden by it.
+the template also gets: `{% for message in errors["form.email"] %}`. So a component can't have a
+field of its own called `error` or `errors`.
 
 When errors change:
 
+- **Typing in a field clears that field's errors** (and those of paths under it: setting `form`
+  clears `form.email`), since the user is fixing it. Other fields' errors stay, the server's
+  included.
 - An action, or the `updated` hook, that fails with field errors **replaces** them all.
-- One that **succeeds clears them all**, the server's included. With an `updated` hook, that's
-  every keystroke the hook returns `Ok` for. Without one, errors stay while people type, until
-  the next action.
-- One that fails without field errors (a `500`, or offline) clears them too.
+- An action that **succeeds clears them all**. An `updated` hook that succeeds leaves them as
+  they are.
+- An action that fails without field errors (a `500`, or offline) clears them too. An `updated`
+  hook that does leaves them.
 
 Errors live in the browser, beside the state but not in it. [Tests](testing.md) see them with
 `assert_has_errors("form.email")` and `assert_has_no_errors()`.

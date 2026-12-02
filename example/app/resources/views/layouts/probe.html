@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>{% block title %}Probe{% endblock %}</title>
+    <style id="probe-style">
+        body { font: 15px/1.55 Georgia, serif; max-width: 40rem; margin: 2rem auto; padding: 0 1rem; }
+        .card { border: 1px dashed #999; padding: .6rem .9rem; margin: .6rem 0; }
+        h3 { font: 600 .75rem ui-monospace, monospace; margin: 0 0 .3rem; }
+    </style>
+</head>
+<body>
+    <nav>
+        <a href="/" u-navigate>Home</a>
+        <a href="/lab" u-navigate>Lab</a>
+        <a href="/probe" u-navigate>Probe</a>
+        <a href="/probe/two" u-navigate>Probe two</a>
+        <span u-persist="tally">{{ component("tally") }}</span>
+    </nav>
+    {% block content %}{{ slot }}{% endblock %}
+    {{ unscripted_scripts("/app.wasm") }}
+</body>
+</html>

@@ -62,13 +62,16 @@ and a missing one is `null`, which only an `Option` accepts. A Laravel error wit
 reaches the browser as "Server Error" unless `APP_DEBUG` is on; a `ServerError` you make yourself
 is sent as you wrote it, so keep internal details out of its message.
 
-## Mount hooks are endpoints too
+## Mount hooks
 
 A [lazy component](server-rendering.md#lazy-components) is mounted through a built-in server
-function, and the browser sends it the component's name and props. So anyone can ask the server
-to mount **any** component, with **any** props, and get back its whole state after `mount`.
+function, with the props the browser sends. Lazy children can appear wherever a template puts
+them, in the browser too, so the server can't know which ones a page really has: anyone can ask
+it to mount any component with any props, and get back the state its `mount` hook makes. Treat
+every `mount` hook as you would a `#[server]` function:
 
-- Check in `mount` what you'd check in a server function, using `unscripted_ui::request()`.
+- Check in `mount` what you'd check in a server function, using `unscripted_ui::request()`. The
+  page's query string comes with the call, for `#[url]` fields, and is user input.
 - Don't let `mount` load data the props choose without checking that the user may see it.
 
 ## CSRF
@@ -150,8 +153,9 @@ scripts' casual reach, not from the person at the keyboard.
 ## Uploads
 
 `POST /unscripted/upload` accepts files from anyone who passes the `web` middleware, and keeps
-them in `unscripted-tmp/` on the default disk until a server function stores them. Delete old
-ones on a schedule, and consider a rate limit on the route. A server function can trust an
-`Upload`'s `verified_size()` and `verified_content_type()`, which come from an encrypted token
-only the server can open, but not its `name`, `size` and `content_type` fields, which the
-browser sends. See [File uploads](file-uploads.md).
+them in `unscripted-tmp/` on the default disk until a server function stores them; ones not
+stored within a day are deleted as later uploads come. Consider a rate limit on the route. A
+server function can trust an `Upload`'s `verified_size()` and `verified_content_type()`, which
+come from an encrypted token only the server can open, but not its `name`, `size` and
+`content_type` fields, which the browser sends. The token works only in the session that
+uploaded the file. See [File uploads](file-uploads.md).

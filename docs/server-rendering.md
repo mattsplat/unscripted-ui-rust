@@ -183,13 +183,14 @@ impl Weather {
 }
 ```
 
-The page shows a `<div>` holding the placeholder text. Once that's on screen, and the wasm is
-running, the browser asks the server to mount the component: `Default`, the props, then its
-`mount` hook. The state comes back, and the browser renders it in the placeholder's place. After
+The page shows a `<div>` holding the placeholder. Once that's on screen, and the wasm is
+running, the browser asks the server to mount the component: `Default`, the props, its `#[url]`
+fields from the page's query string, then its `mount` hook. The state comes back, and the browser renders it in the placeholder's place. After
 that it's an ordinary child, and keeps its state when its parent renders again.
 
-- The placeholder is text, escaped: HTML in it shows as written.
+- The placeholder is text, escaped, unless the template marks it safe:
+  `placeholder="<span class=\"spinner\"></span>"|safe`, or a value made with `|safe`.
 - The request is a call to the server, so it needs the network. Offline, the placeholder stays.
-- A lazy component's `#[url]` fields aren't read from the address bar.
-- Its `mount` gets the props from the page, and anyone can send others. See
-  [Security](security.md#mount-hooks-are-endpoints-too).
+- A lazy child loads wherever it first appears: in a page from the server, or when its parent
+  renders in the browser. The server mounts it with the props the browser sends, so its `mount`
+  hook is a public endpoint. See [Security](security.md#mount-hooks).

@@ -15,18 +15,18 @@ show that it's waiting.
 ```
 
 - **The name** is an action's, including one started by an event, a poll or `$parent`. For a
-  file input, it's the field: `u-loading="photo"` shows while `u-model="photo"` uploads.
+  file input, it's the field: `u-loading="photo"` shows while `u-model="photo"` uploads. For the
+  `updated` hook, it's the field too: `u-loading="query"` shows while `updated("query")` runs.
 - **`.remove`** hides the element instead. **`.delay`** waits 200 ms first, so quick calls don't
-  flash. Together, write them in that order, `u-loading.remove.delay`: the other order isn't
-  hidden by the stylesheet.
+  flash. They combine in either order: `u-loading.remove.delay` or `u-loading.delay.remove`.
 - `ui.js` hides these elements with `display: none !important`. When one shows, its own
   `display` applies.
 - An element follows its own component's actions. One inside a child follows the child's.
-- The `updated` hook doesn't count, even an `async` one that calls the server.
 
 ## Busy state
 
-While any action runs, the component's root element has a `u-busy` attribute, for CSS:
+While any action or `updated` hook runs, the component's root element has a `u-busy` attribute,
+for CSS:
 
 ```css
 [u-busy] .results { opacity: .5; }
@@ -42,52 +42,39 @@ the one running.
 
 ## Forms locked while busy
 
-While an action started by a form's `submit` runs, the form's buttons are disabled and its
-fields read-only. See [Forms](forms.md#locked-while-busy).
+While an action started by a form's `submit` runs, the form's text fields are read-only and its
+buttons, checkboxes, radios and selects disabled. See [Forms](forms.md#locked-while-busy).
 
 ## Work in the browser that takes a while
 
 The WebAssembly runs on the page's thread. While an action is busy in the browser, decoding an
-image or parsing a large file, the browser can't paint: `u-loading` is shown and hidden again
-before anything appears, and the page doesn't respond. The same holds for an `async` action
-until it waits on the server.
+image or parsing a large file, the browser can't paint, and the page doesn't respond.
 
-So split the work in two: an action that sets a flag and returns, so the component renders, and
-then the work, once the browser has painted. `ui.js` can't wait for a paint, so the page's
-JavaScript helps, with an [event](events.md) each way:
-
-```rust
-#[actions]
-impl Report {
-    pub fn build(&mut self) {
-        self.working = true;
-        unscripted_ui::dispatch("report:paint", ());
-    }
-
-    #[on("report:painted")]
-    pub fn run(&mut self) {
-        self.rows = crunch(&self.data);
-        self.working = false;
-    }
-}
-```
+So when the component has a `u-loading` that **names** the action (or, for the `updated` hook,
+the field), `ui.js` shows it, and the component's `u-busy`, first, and starts the action once
+the browser has painted them:
 
 ```html
 <button u-on:click="build">Build the report</button>
-{% if working %}<p>Working…</p>{% endif %}
+<span u-loading="build">Working…</span>
 ```
 
-```js
-// A frame callback runs just before the next paint; a timeout from it runs just after.
-const afterPaint = (fn) => requestAnimationFrame(() => setTimeout(fn, 0));
-window.addEventListener('report:paint', () => afterPaint(() => Unscripted.dispatch('report:painted')));
-```
+"Working…" shows, the work runs, and it goes when the work ends. That costs the action one frame
+(about 16 ms) before it starts, so only these actions wait for it: one with no `u-loading` naming
+it starts at once.
 
-`build` renders "Working…" as it returns, the browser paints it, and only then does `run` start.
-With more than one `Report` on the page, each hears `report:painted`: put an id in the payload,
-or use `Unscripted.dispatchTo`. The demo's image editor works this way: a change of setting sets
-`processing`, and the work happens after the paint, once for however many changes came
-meanwhile.
+- A plain `u-loading` (no name) and `.delay` don't wait for a paint, so they show only for
+  waits on the server: with every action, or for 200 ms, they'd mostly flash.
+- `[u-busy]` styles alone don't either: add a `u-loading` naming the action.
+- An action that comes while the component is busy with another waits its turn, and starts as
+  that one ends, without a paint between them.
+- A quick action named by a `u-loading` shows it for a frame.
+
+To show something rendered from the state instead, such as a field set at the start, split the
+work in two with [events](events.md): an action that sets the field and dispatches an event the
+page's JavaScript answers after the next paint
+(`requestAnimationFrame(() => setTimeout(fn, 0))`), and an action listening for the answer that
+does the work.
 
 ## Offline
 

@@ -1,0 +1,34 @@
+<section>
+    <h1>Probe</h1>
+    <div class="card" id="early"><h3>clicks before the wasm starts</h3>
+        <button u-on:click="click">Click</button> clicked {{ clicks }}
+    </div>
+    <div class="card" id="lazy"><h3>a lazy child with a &lt;p&gt; root</h3>
+        {{ component("ticker", {}, key="ticker", lazy=true, placeholder="Loading the ticker…") }}
+    </div>
+    <div class="card" id="later"><h3>a lazy child that first appears in the browser</h3>
+        <button u-on:click="$set('weather', true)">Show the weather</button>
+        {% if weather %}{{ component("weather", {"city": "Porto"}, key="later", lazy=true, placeholder="Loading weather…") }}{% endif %}
+    </div>
+    <form class="card" id="lock" u-on:submit.prevent="save_slowly"><h3>form locking · u-loading.delay.remove</h3>
+        <label><input type="checkbox" u-model="agree"> agree</label>
+        <label><input type="radio" name="size" value="s" u-model="size"> S</label>
+        <label><input type="radio" name="size" value="m" u-model="size"> M</label>
+        <label><input type="radio" name="size" value="l" u-model="size" disabled> L (disabled by the page)</label>
+        <select u-model="color"><option value="">colour</option><option>red</option><option>blue</option></select>
+        <button>Save slowly</button>
+        <span id="idle" u-loading.delay.remove="save_slowly">Idle</span>
+        <span id="idle2" u-loading.remove.delay="save_slowly">Idle too</span>
+        {{ saved }}
+    </form>
+    <div class="card" id="number"><h3>u-model.number</h3>
+        <input id="amount" u-model.number="amount" autocomplete="off"> amount is {{ amount }}
+    </div>
+    <div class="card" id="caret"><h3>the caret when the text changes under it</h3>
+        <textarea id="text" u-model="text" rows="4" cols="40"></textarea>
+    </div>
+    <div class="card" id="slow"><h3>u-loading for work in the browser</h3>
+        <button u-on:click="crunch">Crunch</button> <span id="crunching" u-loading="crunch">Crunching…</span> crunched {{ crunched }}
+        <br><input id="query" u-model="query" placeholder="search slowly" autocomplete="off"> <span id="searching" u-loading="query">Searching…</span> searched {{ searched }}
+    </div>
+</section>

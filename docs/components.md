@@ -105,13 +105,13 @@ each serialized field of the component as a variable:
   `component(...)`, a [nested component](nested-components.md).
 - **The template sees only state.** There's no `self`, no calling the component's methods, and
   no Laravel helpers: compute what the template shows into fields (see
-  [properties](properties.md#computed-values)). A state field named `errors` is hidden by the
-  error messages the template gets under that name, so don't use it.
+  [properties](properties.md#computed-values)). A field can't be called `error` or `errors`:
+  those names are the field errors, and `#[derive(Component)]` says so at compile time.
 - **What MiniJinja's builtins give works:** `if`, `for` (with `loop.index` and `else`), `set`,
   `macro` and `call`, filters such as `length`, `default`, `join`, `upper`, `selectattr` and
-  `rejectattr`, and tests. The browser build leaves out `include`, `extends` and `import`,
-  `break` and `continue`, and the `tojson` filter: a template that uses them fails in the
-  browser, even if the server renders it. Use a `macro` for markup you repeat.
+  `rejectattr`, `tojson` and `urlencode`, `break` and `continue`, and tests. `include`,
+  `extends` and `import` work with another component's template, by its name. The browser has
+  the same features as the server, so a template that renders on one renders on the other.
 
 `u-*` attributes wire the template to the component: `u-on:click`, `u-model`, `u-loading` and
 the rest. See [actions](actions.md), [forms](forms.md) and the
@@ -176,11 +176,11 @@ A component's name is its struct's name in snake case: `Counter` is `counter`, `
 `todo_list`. The name is how the page and the server refer to it: in `component("todo_list")`,
 in `$dispatchTo('todo_list', ...)`, and in the `u-component` attribute of its root element.
 
-Each capital letter starts a new word, so `HTMLPreview` would be `h_t_m_l_preview`. Give such a
-component a name of your own:
+A run of capitals is one word, so `HTMLPreview` is `html_preview`, and a capital after a digit
+stays with it, so `Outpost2D` is `outpost2d`. For another name, give your own:
 
 ```rust
-#[component(template = "templates/preview.html", name = "html_preview")]
+#[component(template = "templates/preview.html", name = "preview")]
 pub struct HTMLPreview { /* ... */ }
 ```
 

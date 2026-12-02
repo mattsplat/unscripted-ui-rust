@@ -134,8 +134,8 @@ impl Notes {
 - **Showing it.** `u-loading="save"` shows an element only while `save` runs, and the
   component's root has a `u-busy` attribute while any action runs. See
   [loading states](loading-states.md).
-- **Forms lock.** While a form's `u-on:submit` action runs, its buttons are disabled and its
-  fields read-only, so it can't be sent twice.
+- **Forms lock.** While a form's `u-on:submit` action runs, its text fields are read-only and
+  its buttons and other controls disabled, so it can't be sent twice.
 - **Several calls** run one after another with `.await`. Nothing batches them.
 
 ## Actions the page knows
@@ -185,15 +185,18 @@ depends on the error:
 | Another error, status 500 or above | Shows the message in a panel over the page, and in the console |
 | Another error, below 500 (403, 404, an offline call's 0) | Logs it to the console only, clears the field errors, and renders |
 
+The `updated` hook is different: when it succeeds, or fails without field errors, other fields'
+errors stay (see [Forms](forms.md#showing-errors)).
+
 ```html
 {% if error("draft") %}<p class="error">{{ error("draft") }}</p>{% endif %}
 ```
 
 Things to know:
 
-- **Field errors last until the next action.** Any action that succeeds clears them, including
-  an `updated` hook: in a component with one, typing in a `u-model` input clears the messages
-  from the last failed submit.
+- **Field errors last until the next action,** or until the user changes that field: typing in
+  a `u-model` input clears that field's messages only, and the `updated` hook doesn't clear the
+  others.
 - **Changes made before the error are kept.** An action that fails half way still renders what
   it changed; there's no rollback.
 - **A 4xx without field errors is silent** apart from the console. To tell the user, match the

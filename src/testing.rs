@@ -26,8 +26,8 @@ use std::rc::Rc;
 use serde::Serialize;
 use serde_json::Value as Json;
 
-use crate::server::{RECORDED, Recorded, as_call};
-use crate::{Component, ServerError, render_template, set_path, with_props};
+use crate::server::{Recorded, as_call};
+use crate::{Component, ServerError, clear_errors, render_template, set_path, with_props};
 
 /// A component in a test. See the [module](self) for an example.
 pub struct Tested<C: Component> {
@@ -47,12 +47,14 @@ pub async fn test<C: Component>(props: impl Serialize) -> Tested<C> {
     let props = serde_json::to_value(props).expect("the props can't be serialized");
     let state = with_props::<C>(&props).expect("the props don't fit");
     let mut component: C = serde_json::from_value(state).expect("the props don't fit");
-    as_call(component.__mount()).await.expect("the mount hook failed");
+    as_call(component.__mount()).await.0.expect("the mount hook failed");
     Tested { component: Rc::new(RefCell::new(component)), errors: BTreeMap::new(), failure: None, recorded: Recorded::default() }
 }
 
 impl<C: Component> Tested<C> {
-    /// Sets a field, or a path in one, as `u-model` does, and runs the `updated` hook.
+    /// Sets a field, or a path in one, as `u-model` does, and runs the `updated` hook with the
+    /// path. As in the browser, the field's own errors go, and other fields' stay unless the hook
+    /// fails with errors of its own.
     pub async fn set(&mut self, path: &str, value: impl Serialize) -> &mut Self {
         {
             let mut component = self.component.borrow_mut();
@@ -60,10 +62,13 @@ impl<C: Component> Tested<C> {
             set_path(&mut state, path, serde_json::to_value(value).expect("the value can't be serialized"));
             *component = serde_json::from_value(state).unwrap_or_else(|e| panic!("`{path}` can't take that value: {e}"));
         }
-        let field = path.split('.').next().unwrap_or_default().to_owned();
-        let result = self.run("$updated", vec![field.into()]).await;
-        if !matches!(&result, Err(error) if error.status == 404) {
-            self.finish(result);
+        clear_errors(&mut self.errors, path);
+        match self.run("$updated", vec![path.into()]).await {
+            // Done, or there's no `updated` hook.
+            Ok(()) => {}
+            Err(error) if error.status == 404 => {}
+            Err(error) if !error.errors.is_empty() => self.errors = error.errors,
+            Err(error) => self.failure = Some(error),
         }
         self
     }
@@ -81,9 +86,8 @@ impl<C: Component> Tested<C> {
     }
 
     async fn run(&mut self, method: &str, args: Vec<Json>) -> Result<(), ServerError> {
-        RECORDED.with(|r| *r.borrow_mut() = Recorded::default());
-        let result = as_call(C::__dispatch(self.component.clone(), method.to_owned(), args)).await;
-        self.recorded = RECORDED.with(|r| std::mem::take(&mut *r.borrow_mut()));
+        let (result, recorded) = as_call(C::__dispatch(self.component.clone(), method.to_owned(), args)).await;
+        self.recorded = recorded;
         result
     }
 
@@ -157,7 +161,7 @@ impl<C: Component> Tested<C> {
     /// Asserts that the last action dispatched the event.
     #[track_caller]
     pub fn assert_dispatched(&self, name: &str) -> &Self {
-        assert!(self.recorded.dispatches.iter().any(|(n, ..)| n == name), "expected `{name}` to be dispatched, got {:?}", self.recorded.dispatches);
+        assert!(self.recorded.dispatches.iter().any(|d| d.name == name), "expected `{name}` to be dispatched, got {:?}", self.recorded.dispatches);
         self
     }
 
@@ -166,7 +170,7 @@ impl<C: Component> Tested<C> {
     pub fn assert_dispatched_with(&self, name: &str, payload: impl Serialize) -> &Self {
         let payload = serde_json::to_value(payload).expect("the payload can't be serialized");
         assert!(
-            self.recorded.dispatches.iter().any(|(n, p, _)| n == name && *p == payload),
+            self.recorded.dispatches.iter().any(|d| d.name == name && d.payload == payload),
             "expected `{name}` with {payload}, got {:?}",
             self.recorded.dispatches
         );
@@ -176,14 +180,14 @@ impl<C: Component> Tested<C> {
     /// Asserts that the last action didn't dispatch the event.
     #[track_caller]
     pub fn assert_not_dispatched(&self, name: &str) -> &Self {
-        assert!(!self.recorded.dispatches.iter().any(|(n, ..)| n == name), "expected `{name}` not to be dispatched");
+        assert!(!self.recorded.dispatches.iter().any(|d| d.name == name), "expected `{name}` not to be dispatched");
         self
     }
 
     /// Asserts that the last action redirected (or navigated) to the URL.
     #[track_caller]
     pub fn assert_redirect(&self, url: &str) -> &Self {
-        assert_eq!(self.recorded.redirect.as_deref(), Some(url), "the redirect");
+        assert_eq!(self.recorded.redirect.as_deref().or(self.recorded.navigate.as_deref()), Some(url), "the redirect");
         self
     }
 }

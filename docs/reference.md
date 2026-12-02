@@ -24,7 +24,7 @@ linked in the last column explain each one.
 | `u-model.number`, `u-model.boolean` | Sets a number (`null` when empty), or a bool (`"true"` or `"1"`) | [Forms](forms.md) |
 | `u-model` on a checkbox, radio or select | A checkbox sets a bool, or adds and removes its `value` in a list field. A radio sets its `value`. A `multiple` select sets a list | [Forms](forms.md) |
 | `u-model` on `<input type="file">` | Uploads the chosen files at once; the field gets an `Upload`, or a list with `multiple` | [File uploads](file-uploads.md) |
-| `u-loading="save"` | Shown only while that action runs; `save,remove` for either, no value for any. For an upload, name the field | [Loading states](loading-states.md) |
+| `u-loading="save"` | Shown only while that action runs; `save,remove` for either, no value for any. For an upload or the `updated` hook, name the field | [Loading states](loading-states.md) |
 | `u-loading.remove` | Hidden while it runs, instead | [Loading states](loading-states.md) |
 | `u-loading.delay` | Shown only once it has run for 200 ms | [Loading states](loading-states.md) |
 | `u-offline` | Shown only while the page can't reach the server | [Offline](offline.md) |
@@ -55,13 +55,15 @@ Used anywhere an action's name goes, such as `u-on:click="$refresh"`.
 | Helper | Where | Does | More |
 |---|---|---|---|
 | `error("field")` | Component templates | The field's first validation message from the last failed action, or nothing. Takes paths, such as `error("form.title")` | [Forms](forms.md) |
-| `errors` | Component templates | All of them: a map from field to messages | [Forms](forms.md) |
-| `component("name", props, key=..., lazy=true, placeholder="...")` | Component templates and page views | A child component from its `Default`, with the props (a map) over it. `key` matches it across renders; `lazy` mounts it on the server once it's on screen, showing `placeholder` text meanwhile | [Nested components](nested-components.md) |
+| `errors` | Component templates | All of them: a map from field to messages. A component can't have a field called `error` or `errors` | [Forms](forms.md) |
+| `component("name", props, key=..., lazy=true, placeholder="...")` | Component templates and page views | A child component from its `Default`, with the props (a map) over it. `key` matches it across renders; `lazy` mounts it on the server once it's on screen, showing `placeholder` meanwhile (text, or HTML marked `\|safe`) | [Nested components](nested-components.md) |
 | `unscripted_scripts("/app.wasm")` | The layout | `ui.js`, your wasm, and the runtime that starts it, with the transport and poll interval | [Installation](installation.md) |
 | `\|safe` | Anywhere | MiniJinja's filter: outputs a value without escaping it. Everything else is escaped | [Security](security.md#escaping-and-safe) |
 
 The rest of MiniJinja's syntax works as usual: `{% if %}`, `{% for %}` with `{% else %}`,
-filters such as `|length`, and `{% extends %}` and blocks in your Laravel views.
+filters such as `|length` and `|tojson`, `{% break %}` and `{% continue %}`, and `{% include %}`,
+`{% extends %}` and `{% import %}` with other components' templates by name, the same in the
+browser as on the server. In your Laravel views, `{% extends %}` and blocks work as usual.
 
 ### Attributes the library writes
 
@@ -92,7 +94,7 @@ You don't write these; they're useful to know when reading the page or styling i
 | `#[reactive]` | A field of a child | Takes the parent's new value from the props on each parent render | [Nested components](nested-components.md) |
 | `#[actions]` | The component's `impl` block | Its `pub fn`s and `pub async fn`s taking `&mut self` are actions the page calls. Arguments come from the page as JSON. An action returns nothing or `Result<(), E>` where `E: Into<ServerError>`. One block per component | [Actions](actions.md) |
 | `async fn mount(&mut self)` | In the `#[actions]` block | Runs on the server before the first render (`page::<C>`, `mount::<C>`, lazy children, `testing::test`). Left out of the browser build. May return `Result<(), ServerError>` | [Lifecycle hooks](lifecycle-hooks.md) |
-| `fn updated(&mut self, field: &str)`, or `async fn` | In the `#[actions]` block | Runs in the browser after `u-model` or `$set` changes a field, with the top-level field's name | [Lifecycle hooks](lifecycle-hooks.md) |
+| `fn updated(&mut self, field: &str)`, or `async fn` | In the `#[actions]` block | Runs in the browser after `u-model` or `$set` changes a field, with its path, such as `form.email` | [Lifecycle hooks](lifecycle-hooks.md) |
 | `#[on("name")]` | An action | Called when a component or the page's JavaScript dispatches `name`, with the payload as its argument | [Events](events.md) |
 | `#[on("offline")]`, `#[on("online")]` | An action | Called when the page loses, and finds again, the server | [Offline](offline.md) |
 | `#[on(changed = "topic")]` | An action | Called when the server calls `changed("topic")`. `{field}` in the topic is filled from the state | [Live updates](live-updates.md) |
@@ -102,10 +104,12 @@ You don't write these; they're useful to know when reading the page or styling i
 
 ## Functions
 
-### In actions (both builds)
+### In actions and server functions
 
-In the browser these act on the page. In the server build, where actions only run in tests, they
-record what was asked for the [test asserts](testing.md), and do nothing for any page.
+In an action, in the browser, these act on the page at once. In a `#[server]` function they're
+collected while it runs and sent back with its answer, over a `POST` or the socket, and the page
+applies them when it arrives. In [tests](testing.md) they're recorded for the asserts. Anywhere
+else on the server, there's no page to act on: they do nothing, and the log says so.
 
 | Function | Does | More |
 |---|---|---|
@@ -137,6 +141,7 @@ Server build only: call them from `#[server]` functions, `mount` hooks, handlers
 | `unscripted_ui::changed_to_others(topic)` | The same, leaving out the socket that made the current call | [Live updates](live-updates.md) |
 | `unscripted_ui::publish(topic, data)` | Sends the data to every page listening with `#[on(push = ...)]`. Needs the socket | [Live updates](live-updates.md#sending-the-data-itself) |
 | `unscripted_ui::publish_to_others(topic, data)` | The same, leaving out the socket that made the current call | [Live updates](live-updates.md#sending-the-data-itself) |
+| `unscripted_ui::on_disconnect(cleanup)` | In a call over the socket: runs `cleanup` (a `FnOnce() + Send`) when that socket closes, and returns `true`. Over a `POST` it's dropped without running, and returns `false` | [WebSockets](websockets.md#when-a-page-leaves) |
 
 ### Types
 

@@ -250,7 +250,7 @@ functions. After editing a component or a template, build the `.wasm` again and 
 app. A stale `.wasm` shows up as state that won't deserialize, a component it doesn't have, or
 "there's no server function called `...`".
 
-The `.wasm` is about 300 KB gzipped for the example's six components. Serve it compressed.
+The `.wasm` is about 330 KB gzipped for the example's six components. Serve it compressed.
 
 ## Next
 

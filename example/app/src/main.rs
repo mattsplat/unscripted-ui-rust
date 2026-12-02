@@ -8,7 +8,7 @@
 use std::process::ExitCode;
 use std::sync::atomic::Ordering;
 
-use components::{Chat, Counter, Lab, server};
+use components::{Chat, Counter, Lab, Probe, server};
 use laravel::prelude::*;
 use laravel::view::View;
 
@@ -23,6 +23,10 @@ async fn home() -> laravel::Result<View> {
         .with_html("chat", unscripted_ui::render(&chat)?))
 }
 
+async fn probe_two() -> laravel::Result<View> {
+    Ok(view("probe_two", ()))
+}
+
 fn main() -> ExitCode {
     Application::configure()
         .with_providers(|providers| {
@@ -34,6 +38,8 @@ fn main() -> ExitCode {
             routing.web(|route| {
                 route.get("/", home);
                 route.get("/lab", unscripted_ui::page::<Lab>);
+                route.get("/probe", unscripted_ui::page::<Probe>);
+                route.get("/probe/two", probe_two);
             });
         })
         .run()

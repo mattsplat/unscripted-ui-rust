@@ -32,9 +32,10 @@ From a template, with no action of your own:
 
 - Listeners hear an event straight away, before the action that dispatched it has finished or
   rendered.
-- `dispatch` and `dispatch_to` work in **actions**, which run in the browser. Called in a
-  `#[server]` function they do nothing for the page: on the server they're only recorded, for
-  [tests](testing.md) (`assert_dispatched("note-saved")`).
+- `dispatch` and `dispatch_to` work in **actions**, which run in the browser, and in
+  **`#[server]` functions**: there, the events go back with the function's answer, and the
+  page's listeners hear them once it arrives, after the waiting action has carried on. In
+  [tests](testing.md), both are recorded (`assert_dispatched("note-saved")`).
 
 ## Listening
 
@@ -61,7 +62,8 @@ component included, and renders again.
 - One action can listen for several events: repeat the attribute.
 - A component that's busy with another action runs the listener after it.
 - `#[on("online")]` and `#[on("offline")]` hear the page lose and find the server: see
-  [Offline](offline.md). `#[on(changed = "topic")]` and `#[on(push = "topic")]` hear the
+  [Offline](offline.md). They aren't fired on `window`, where the browser has its own `online`
+  and `offline` events. `#[on(changed = "topic")]` and `#[on(push = "topic")]` hear the
   server: see [Live updates](live-updates.md).
 
 ## To the page's JavaScript
@@ -137,4 +139,5 @@ A child tells its parent with `dispatch_to`, or calls it with `$parent.action()`
 
 An action can also send the browser somewhere: `unscripted_ui::redirect(url)` with a full page
 load, or `unscripted_ui::navigate(url)` without one. Both happen at once, while the action runs.
+From a `#[server]` function, they happen when its answer reaches the page.
 See [Navigation](navigation.md).

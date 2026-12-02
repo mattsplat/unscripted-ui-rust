@@ -5,6 +5,7 @@
 
 use proc_macro::TokenStream;
 use quote::{format_ident, quote};
+use syn::ext::IdentExt;
 use syn::spanned::Spanned;
 use syn::{
     Data, DeriveInput, Fields, FnArg, ImplItem, ItemFn, ItemImpl, LitStr, Pat, ReturnType, Visibility,
@@ -62,7 +63,16 @@ fn component(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     };
     let (mut url, mut reactive) = (Vec::new(), Vec::new());
     for field in &fields.named {
-        let field_name = field.ident.as_ref().unwrap().to_string();
+        let ident = field.ident.as_ref().unwrap();
+        let field_name = ident.unraw().to_string();
+        if field_name == "error" || field_name == "errors" {
+            return Err(syn::Error::new(
+                ident.span(),
+                format!(
+                    "a component can't have a field called `{field_name}`: its template's `error(\"field\")` and `errors` are the field errors. Rename it"
+                ),
+            ));
+        }
         if field.attrs.iter().any(|attr| attr.path().is_ident("url")) {
             url.push(field_name.clone());
         }
@@ -89,17 +99,21 @@ fn component(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     })
 }
 
+/// `TodoList` is `todo_list`. A run of capitals is one word (`HTMLPreview` is `html_preview`),
+/// and a capital after a digit stays with it (`Outpost2D` is `outpost2d`) unless it starts a
+/// word (`Vec3Field` is `vec3_field`).
 fn snake(name: &str) -> String {
+    let chars: Vec<char> = name.chars().collect();
     let mut out = String::new();
-    for (index, c) in name.chars().enumerate() {
-        if c.is_uppercase() {
-            if index > 0 {
+    for (index, &c) in chars.iter().enumerate() {
+        if c.is_uppercase() && index > 0 {
+            let previous = chars[index - 1];
+            let next_is_lower = chars.get(index + 1).is_some_and(|n| n.is_lowercase());
+            if previous.is_lowercase() || ((previous.is_uppercase() || previous.is_ascii_digit()) && next_is_lower) {
                 out.push('_');
             }
-            out.extend(c.to_lowercase());
-        } else {
-            out.push(c);
         }
+        out.extend(c.to_lowercase());
     }
     out
 }
@@ -112,7 +126,7 @@ fn snake(name: &str) -> String {
 ///   render (with `unscripted_ui::mount`, `page::<C>`, or a lazy child). It's left out of the
 ///   browser build, so it may use server-only code.
 /// - `fn updated(&mut self, field: &str)`, or `async fn`, is a **hook** that runs in the
-///   browser after `u-model` changes a field.
+///   browser after `u-model` changes a field, with its path (`"form.email"`).
 /// - `#[on("saved")]` calls an action when a component on the page dispatches `saved`;
 ///   `#[on(changed = "todos")]` when the server says `todos` changed; `#[on(push = "rooms.{id}")]`
 ///   with what the server publishes there. `{field}` is filled from the component's state.
@@ -351,4 +365,27 @@ fn server_impl(item: &ItemFn) -> syn::Result<proc_macro2::TokenStream> {
             .await
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::snake;
+
+    #[test]
+    fn struct_names_become_snake_case() {
+        for (name, expected) in [
+            ("Counter", "counter"),
+            ("TodoList", "todo_list"),
+            ("HTMLPreview", "html_preview"),
+            ("ImageEditor", "image_editor"),
+            ("DataLab", "data_lab"),
+            ("Outpost2D", "outpost2d"),
+            ("Vec3Field", "vec3_field"),
+            ("HTTPServer2", "http_server2"),
+            ("Ui", "ui"),
+            ("A", "a"),
+        ] {
+            assert_eq!(snake(name), expected, "{name}");
+        }
+    }
 }

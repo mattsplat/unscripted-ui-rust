@@ -150,10 +150,13 @@ impl ServiceProvider for Ui {
             // .wasm, and the runtime that starts it.
             environment.add_function("unscripted_scripts", move |wasm: String| {
                 let src = |path: &str| escape(&laravel::url::vendor_asset("unscripted", path));
+                // `data-since`: how far topics' versions had got when this page was rendered, so the
+                // page's first poll can tell what changed after.
                 laravel::view::minijinja::Value::from_safe_string(format!(
-                    "<script src=\"{}\" data-transport=\"{}\" data-poll=\"{poll}\"></script>\n<script type=\"application/rust\" src=\"{}\"></script>\n<script src=\"{}\"></script>",
+                    "<script src=\"{}\" data-transport=\"{}\" data-poll=\"{poll}\" data-since=\"{}\"></script>\n<script type=\"application/rust\" src=\"{}\"></script>\n<script src=\"{}\"></script>",
                     src("ui.js"),
                     if socket { "socket" } else { "http" },
+                    SEQUENCE.load(Ordering::Relaxed),
                     escape(&wasm),
                     src("runtime/auto.js"),
                 ))
@@ -217,13 +220,14 @@ impl From<InvalidInput> for ServerError {
     }
 }
 
-/// What a running call needs to know: the request it came on, the socket it came over, and
-/// where its streamed text goes.
+/// What a running call needs to know: the request it came on, the socket it came over, where
+/// its streamed text goes, and what it asks the page to do.
 #[derive(Clone)]
 struct Current {
     parts: Arc<Parts>,
     socket: Option<u64>,
     streams: Option<Streams>,
+    effects: Arc<Mutex<Recorded>>,
 }
 
 /// Streamed text: sent on the socket as it comes, or kept for the `POST`'s answer.
@@ -287,6 +291,7 @@ struct Call {
 }
 
 async fn run(current: Current, call: Call) -> Json {
+    let effects = current.effects.clone();
     let result = CURRENT
         .scope(current, async {
             if call.call == "unscripted::mount" {
@@ -298,10 +303,16 @@ async fn run(current: Current, call: Call) -> Json {
             }
         })
         .await;
-    match result {
+    let mut answer = match result {
         Ok(value) => json!({ "id": call.id, "ok": value }),
         Err(error) => json!({ "id": call.id, "err": error }),
+    };
+    // `dispatch`, `redirect` and the like: the page applies them once the answer is in.
+    let effects = std::mem::take(&mut *effects.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    if !effects.is_empty() {
+        answer["effects"] = serde_json::to_value(effects).unwrap_or_default();
     }
+    answer
 }
 
 /// Validates a form struct, naming its errors by their path in the component, so
@@ -329,9 +340,16 @@ struct Outgoing {
 }
 
 static OUTGOING: LazyLock<broadcast::Sender<Arc<Outgoing>>> = LazyLock::new(|| broadcast::channel(1024).0);
-/// Each topic's version, for pages that poll.
+/// Each topic's version, for pages that poll: the [`SEQUENCE`] number of its last change.
 static VERSIONS: LazyLock<Mutex<HashMap<String, u64>>> = LazyLock::new(Default::default);
+/// Counts every change to any topic. A page carries its value from when it was rendered, so its
+/// first poll for a topic sees a change made since (a version above it).
+static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static NEXT_SOCKET: AtomicU64 = AtomicU64::new(1);
+
+type Cleanup = Box<dyn FnOnce() + Send>;
+/// Each open socket's [`on_disconnect`] cleanups, run when it closes.
+static DISCONNECTS: LazyLock<Mutex<HashMap<u64, Vec<Cleanup>>>> = LazyLock::new(Default::default);
 
 fn send(topic: String, text: String, except: Option<u64>) {
     // No sockets yet is fine.
@@ -343,7 +361,46 @@ fn this_socket() -> Option<u64> {
 }
 
 fn bump(topic: &str) {
-    *VERSIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(topic.to_owned()).or_default() += 1;
+    let mut versions = VERSIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Under the lock, so a topic's version only goes up.
+    versions.insert(topic.to_owned(), SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1);
+}
+
+/// Runs `cleanup` when the socket the current call came over closes, for whatever the call set
+/// up for that page, such as a place in an online list:
+///
+/// ```ignore
+/// #[server]
+/// pub async fn join(room: String, name: String) -> Result<(), ServerError> {
+///     server::add_member(&room, &name);
+///     unscripted_ui::on_disconnect(move || server::remove_member(&room, &name));
+///     Ok(())
+/// }
+/// ```
+///
+/// Returns whether it will run. Over a `POST` there's no connection to watch, so `cleanup` is
+/// dropped without running and this returns `false`: with `Ui::new()`, or while a page's socket
+/// is down, expire what a page set up some other way, such as with a timeout. If the socket has
+/// already closed, `cleanup` runs at once. It runs on the server, in the socket's task, so keep
+/// it quick, and spawn anything slow.
+pub fn on_disconnect(cleanup: impl FnOnce() + Send + 'static) -> bool {
+    let Some(id) = this_socket() else { return false };
+    let mut open = DISCONNECTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(cleanups) = open.get_mut(&id) {
+        cleanups.push(Box::new(cleanup));
+    } else {
+        drop(open);
+        cleanup();
+    }
+    true
+}
+
+/// The socket `id` closed: run its cleanups.
+fn disconnected(id: u64) {
+    let cleanups = DISCONNECTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&id).unwrap_or_default();
+    for cleanup in cleanups {
+        cleanup();
+    }
 }
 
 /// Tells every page listening to `topic` that it changed: their `#[on(changed = "topic")]`
@@ -397,7 +454,7 @@ async fn call(request: Request) -> laravel::Result<JsonResponse<Json>> {
     let call: Call = body(&request)?;
     let (parts, _) = request.into_http().into_parts();
     let kept = Arc::new(Mutex::new(Vec::new()));
-    let current = Current { parts: Arc::new(parts), socket: None, streams: Some(Streams::Kept(kept.clone())) };
+    let current = Current { parts: Arc::new(parts), socket: None, streams: Some(Streams::Kept(kept.clone())), effects: Default::default() };
     let mut answer = run(current, call).await;
     let streams = std::mem::take(&mut *kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
     if !streams.is_empty() {
@@ -457,6 +514,7 @@ async fn connect(settings: Inject<Ui>, request: Request) -> laravel::Result<Resp
 
 async fn serve(mut socket: WebSocket, parts: Arc<Parts>, settings: Ui) {
     let id = NEXT_SOCKET.fetch_add(1, Ordering::Relaxed);
+    DISCONNECTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id, Vec::new());
     let mut outgoing = OUTGOING.subscribe();
     let mut topics: HashSet<String> = HashSet::new();
     // Each call runs in a task of its own, so a slow one doesn't hold up the rest; their answers,
@@ -476,7 +534,7 @@ async fn serve(mut socket: WebSocket, parts: Arc<Parts>, settings: Ui) {
                         }
                     } else if let Ok(call) = serde_json::from_value::<Call>(message) {
                         let streams = Streams::Socket { call: call.id.clone(), out: out.clone() };
-                        let current = Current { parts: parts.clone(), socket: Some(id), streams: Some(streams) };
+                        let current = Current { parts: parts.clone(), socket: Some(id), streams: Some(streams), effects: Default::default() };
                         let out = out.clone();
                         laravel::task::spawn(async move {
                             let _ = out.send(run(current, call).await.to_string());
@@ -502,12 +560,16 @@ async fn serve(mut socket: WebSocket, parts: Arc<Parts>, settings: Ui) {
             },
         }
     }
+    disconnected(id);
 }
 
 // ---- Uploads ---------------------------------------------------------------------------------------
 
-/// Where uploads wait on the default disk until a server function stores them.
+/// Where uploads wait on the default disk until a server function stores them: in a directory
+/// for the hour they came, such as `unscripted-tmp/493500/`, so old ones go a directory at a time.
 const WAITING: &str = "unscripted-tmp";
+/// How many hours an upload waits for a server function to store it before it's deleted.
+const KEEP_HOURS: u64 = 24;
 
 #[derive(Serialize, Deserialize)]
 struct Waiting {
@@ -515,6 +577,30 @@ struct Waiting {
     name: String,
     size: u64,
     content_type: Option<String>,
+    /// The uploader's session: only a call in the same session can use the upload.
+    session: Option<String>,
+}
+
+fn hours_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() / 3600)
+}
+
+/// Deletes the uploads that have waited more than a day: the hours' directories that old. The
+/// upload route runs it, so there's no job to schedule; a listing of at most a day's worth of
+/// directories is cheap.
+async fn sweep() {
+    use laravel::stream::StreamExt;
+    let Ok(mut directories) = laravel::storage::directories(WAITING) else { return };
+    let now = hours_now();
+    while let Some(directory) = directories.next().await {
+        let Ok(directory) = directory else { continue };
+        let hour = directory.rsplit('/').next().and_then(|name| name.parse::<u64>().ok());
+        if hour.is_some_and(|hour| hour + KEEP_HOURS < now)
+            && let Err(error) = laravel::storage::delete_directory(&directory).await
+        {
+            tracing::warn!(%error, "couldn't delete old uploads in {directory}");
+        }
+    }
 }
 
 #[laravel::input]
@@ -525,15 +611,21 @@ struct Files {
 
 /// `POST /unscripted/upload`: keeps the files a `u-model` file input chose, and answers an
 /// `Upload` for each, which the page puts in the field.
-async fn upload(laravel::validation::Valid(form): laravel::validation::Valid<Files>) -> laravel::Result<JsonResponse<Json>> {
+async fn upload(
+    session: laravel::session::Session,
+    laravel::validation::Valid(form): laravel::validation::Valid<Files>,
+) -> laravel::Result<JsonResponse<Json>> {
+    sweep().await;
+    let directory = format!("{WAITING}/{}", hours_now());
     let mut files = Vec::new();
     for file in &form.files {
-        let path = file.store(WAITING).await?;
+        let path = file.store(&directory).await?;
         let waiting = Waiting {
             path,
             name: file.client_name().to_owned(),
             size: file.size(),
             content_type: file.content_type().map(str::to_owned),
+            session: Some(session.id()),
         };
         let token = laravel::crypt::encrypt(&waiting)?;
         files.push(Upload { token, name: waiting.name, size: waiting.size, content_type: waiting.content_type });
@@ -542,8 +634,19 @@ async fn upload(laravel::validation::Valid(form): laravel::validation::Valid<Fil
 }
 
 impl Upload {
+    /// The server's record of the file, if this server made the token for this session.
     fn waiting(&self) -> Result<Waiting, ServerError> {
-        laravel::crypt::decrypt(&self.token).map_err(|_| ServerError::new(422, "That isn't an upload this server made."))
+        let waiting: Waiting =
+            laravel::crypt::decrypt(&self.token).map_err(|_| ServerError::new(422, "That isn't an upload this server made."))?;
+        // The calling request's session: over the socket, the handshake's.
+        let session = CURRENT
+            .try_with(|current| current.parts.extensions.get::<laravel::session::Session>().map(laravel::session::Session::id))
+            .ok()
+            .flatten();
+        if waiting.session.is_none() || waiting.session != session {
+            return Err(ServerError::new(422, "That upload was made in another session."));
+        }
+        Ok(waiting)
     }
 
     /// The file's size in bytes, from the server's record of it.
@@ -556,9 +659,9 @@ impl Upload {
         Ok(self.waiting()?.content_type)
     }
 
-    /// Reads the whole file.
+    /// Reads the whole file into memory, whatever its size: the upload route has limited that.
     pub async fn bytes(&self) -> Result<Vec<u8>, ServerError> {
-        Ok(laravel::storage::get(&self.waiting()?.path).await?.to_vec())
+        Ok(laravel::storage::get_with_limit(&self.waiting()?.path, u64::MAX).await?.to_vec())
     }
 
     /// Moves the file into `directory` on the default disk, under the random name it waited
@@ -579,7 +682,8 @@ impl Upload {
 
 // ---- Components on the server ------------------------------------------------------------------
 
-type Mounter = fn(Json, Option<Arc<Parts>>) -> Pin<Box<dyn Future<Output = Result<Json, ServerError>> + Send>>;
+/// Mounts a component from its props and the page's query string.
+type Mounter = fn(Json, Option<String>) -> Pin<Box<dyn Future<Output = Result<Json, ServerError>> + Send>>;
 
 /// A component type, registered by `#[derive(Component)]`.
 pub struct Kind {
@@ -591,7 +695,7 @@ pub struct Kind {
 
 impl Kind {
     pub const fn of<C: Component>() -> Self {
-        Self { name: C::NAME, template: C::TEMPLATE, render: render_child::<C>, mount: |props, parts| Box::pin(mount_state::<C>(props, parts)) }
+        Self { name: C::NAME, template: C::TEMPLATE, render: render_child::<C>, mount: |props, query| Box::pin(mount_state::<C>(props, query)) }
     }
 }
 
@@ -644,7 +748,7 @@ pub(crate) fn child(child: Child) -> Result<String, String> {
             escape(kind.name),
             escape(&child.props.to_string()),
             escape(&key),
-            escape(child.placeholder.as_deref().unwrap_or_default()),
+            child.placeholder.as_deref().unwrap_or_default(),
         ));
     }
     (kind.render)(&child.props, &key)
@@ -670,22 +774,27 @@ fn html<C: Component>(component: &C, extra: &str) -> Result<String, String> {
 
 /// The state a component starts with: its `Default`, the props, its `#[url]` fields from the
 /// query string, then its `mount` hook.
-async fn mount_state<C: Component>(props: Json, parts: Option<Arc<Parts>>) -> Result<Json, ServerError> {
+async fn mount_state<C: Component>(props: Json, query: Option<String>) -> Result<Json, ServerError> {
     let mut state = with_props::<C>(&props).map_err(|e| ServerError::new(500, e))?;
-    if let Some(query) = parts.as_ref().and_then(|p| p.uri.query()) {
-        for (key, value) in form_urlencoded::parse(query.as_bytes()) {
-            if !C::URL.contains(&key.as_ref()) {
-                continue;
-            }
-            let value = match state.get(key.as_ref()) {
-                Some(Json::Number(_)) => value.parse::<i64>().map(Json::from).ok().or_else(|| value.parse::<f64>().ok().map(Json::from)),
-                Some(Json::Bool(_)) => Some(Json::Bool(value == "1" || value == "true")),
-                Some(Json::String(_) | Json::Null) | None => Some(Json::String(value.clone().into_owned())),
-                _ => serde_json::from_str(&value).ok(),
-            };
-            // A value that doesn't fit, such as `?page=abc`, keeps the default.
-            if let Some(value) = value {
-                state[key.as_ref()] = value;
+    for (key, value) in form_urlencoded::parse(query.unwrap_or_default().trim_start_matches('?').as_bytes()) {
+        if !C::URL.contains(&key.as_ref()) {
+            continue;
+        }
+        // The first reading of the text that the field takes: a string, a number, a bool, or
+        // JSON (a list or a map). One that doesn't fit, such as `?page=abc`, keeps the default.
+        let readings = [
+            Some(Json::String(value.clone().into_owned())),
+            value.parse::<i64>().map(Json::from).ok(),
+            value.parse::<f64>().ok().and_then(serde_json::Number::from_f64).map(Json::Number),
+            Some(Json::Bool(value == "1" || value == "true")),
+            serde_json::from_str(&value).ok(),
+        ];
+        for reading in readings.into_iter().flatten() {
+            let mut tried = state.clone();
+            tried[key.as_ref()] = reading;
+            if serde_json::from_value::<C>(tried.clone()).is_ok() {
+                state = tried;
+                break;
             }
         }
     }
@@ -694,12 +803,16 @@ async fn mount_state<C: Component>(props: Json, parts: Option<Arc<Parts>>) -> Re
     serde_json::to_value(&component).map_err(|e| ServerError::new(500, e.to_string()))
 }
 
-/// The built-in server function a lazy child calls: `[name, props]` → its state.
+/// The built-in server function a lazy child calls: `[name, props, query]` → its state, where
+/// `query` is the page's query string, for `#[url]` fields. Lazy children can appear wherever a
+/// template puts them, in the browser too, so this mounts any component with the props it's
+/// sent: like a `#[server]` function, a `mount` hook is a public endpoint and checks its input.
 async fn mount_lazy(args: Vec<Json>) -> Result<Json, ServerError> {
     let name = args.first().and_then(Json::as_str).unwrap_or_default();
     let kind = KINDS.get(name).ok_or_else(|| ServerError::new(404, format!("`{name}` isn't a component this app has")))?;
-    let parts = CURRENT.try_with(|current| current.parts.clone()).ok();
-    (kind.mount)(args.get(1).cloned().unwrap_or(Json::Null), parts).await
+    let props = args.get(1).cloned().unwrap_or(Json::Null);
+    let query = args.get(2).and_then(Json::as_str).map(str::to_owned);
+    (kind.mount)(props, query).await
 }
 
 /// Renders a component as it is, for the first page load. Pass it to your view with `with_html`.
@@ -726,8 +839,13 @@ pub async fn mount<C: Component>(request: &Request, props: impl Serialize) -> la
     }
     let (parts, ()) = http.into_parts();
     let parts = Arc::new(parts);
-    let current = Current { parts: parts.clone(), socket: None, streams: None };
-    let state = CURRENT.scope(current, mount_state::<C>(props, Some(parts))).await.map_err(|e| laravel::abort_with(e.status, e.message))?;
+    let current = Current { parts: parts.clone(), socket: None, streams: None, effects: Default::default() };
+    let effects = current.effects.clone();
+    let query = parts.uri.query().map(str::to_owned);
+    let state = CURRENT.scope(current, mount_state::<C>(props, query)).await.map_err(|e| laravel::abort_with(e.status, e.message))?;
+    if !effects.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty() {
+        tracing::warn!("{}'s mount hook dispatched or redirected on the first render, which has no page to do it yet; it was ignored", C::NAME);
+    }
     let component: C = serde_json::from_value(state).map_err(|e| laravel::abort_with(500, e.to_string()))?;
     render(&component)
 }
@@ -745,43 +863,80 @@ pub async fn page<C: Component>(request: Request) -> laravel::Result<View> {
 }
 
 /// Runs `future` as a server function would run, with a plain `GET /` as its request: for
-/// `testing`, which runs actions and the server functions they call without a page.
-pub(crate) async fn as_call<T>(future: impl Future<Output = T>) -> T {
+/// `testing`, which runs actions and the server functions they call without a page. Returns what
+/// they asked the page to do too.
+pub(crate) async fn as_call<T>(future: impl Future<Output = T>) -> (T, Recorded) {
     let (parts, ()) = axum::http::Request::new(()).into_parts();
-    let current = Current { parts: Arc::new(parts), socket: None, streams: None };
-    CURRENT.scope(current, future).await
+    let current = Current { parts: Arc::new(parts), socket: None, streams: None, effects: Default::default() };
+    let effects = current.effects.clone();
+    let output = CURRENT.scope(current, future).await;
+    let recorded = std::mem::take(&mut *effects.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    (output, recorded)
 }
 
-// ---- What actions do, in the server build ---------------------------------------------------
+// ---- What a call asks the page to do ---------------------------------------------------------------
 
-/// What actions asked for while `testing` ran them: actions run only in the browser otherwise.
-#[derive(Default)]
+/// What a `#[server]` function (or, in `testing`, an action) asked the page to do while it ran:
+/// collected for the call, sent with its answer, and dropped with it.
+#[derive(Default, Serialize)]
 pub(crate) struct Recorded {
-    pub(crate) dispatches: Vec<(String, Json, Option<String>)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) dispatches: Vec<Dispatch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) redirect: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) navigate: Option<String>,
 }
 
-thread_local! {
-    pub(crate) static RECORDED: RefCell<Recorded> = RefCell::new(Recorded::default());
+impl Recorded {
+    fn is_empty(&self) -> bool {
+        self.dispatches.is_empty() && self.redirect.is_none() && self.navigate.is_none()
+    }
 }
 
-/// Dispatches an event to the components on the page listening with `#[on("name")]`. In the
-/// server build, where actions only run in tests, it's recorded for `testing`.
+#[derive(Debug, Serialize)]
+pub(crate) struct Dispatch {
+    pub(crate) name: String,
+    pub(crate) payload: Json,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) to: Option<String>,
+}
+
+/// Adds to what the current call asks of the page; outside a call there's no page to ask.
+fn record(what: &str, change: impl FnOnce(&mut Recorded)) {
+    let recorded = CURRENT.try_with(|current| change(&mut current.effects.lock().unwrap_or_else(std::sync::PoisonError::into_inner)));
+    if recorded.is_err() {
+        tracing::warn!("unscripted_ui::{what} works only inside a #[server] function; this call did nothing");
+    }
+}
+
+/// Dispatches an event to the components on the page listening with `#[on("name")]`, and to the
+/// page as a `window` `CustomEvent`, once the server function's answer reaches the page.
 pub fn dispatch(name: &str, payload: impl Serialize) {
-    RECORDED.with(|r| r.borrow_mut().dispatches.push((name.to_owned(), serde_json::to_value(payload).unwrap_or(Json::Null), None)));
+    let payload = serde_json::to_value(payload).unwrap_or(Json::Null);
+    record("dispatch", |r| r.dispatches.push(Dispatch { name: name.to_owned(), payload, to: None }));
 }
 
 /// [`dispatch`] to components of type `C` only.
 pub fn dispatch_to<C: Component>(name: &str, payload: impl Serialize) {
-    RECORDED.with(|r| r.borrow_mut().dispatches.push((name.to_owned(), serde_json::to_value(payload).unwrap_or(Json::Null), Some(C::NAME.to_owned()))));
+    let payload = serde_json::to_value(payload).unwrap_or(Json::Null);
+    record("dispatch_to", |r| r.dispatches.push(Dispatch { name: name.to_owned(), payload, to: Some(C::NAME.to_owned()) }));
 }
 
-/// Sends the browser to `url`. In the server build it's recorded for `testing`.
+/// Sends the browser to `url`, with a full page load, once the server function's answer reaches
+/// the page.
 pub fn redirect(url: &str) {
-    RECORDED.with(|r| r.borrow_mut().redirect = Some(url.to_owned()));
+    record("redirect", |r| {
+        r.redirect = Some(url.to_owned());
+        r.navigate = None;
+    });
 }
 
-/// Goes to `url` as `u-navigate` would, without reloading the page. Recorded in the server build.
+/// Goes to `url` as `u-navigate` would, without reloading the page, once the server function's
+/// answer reaches the page.
 pub fn navigate(url: &str) {
-    redirect(url);
+    record("navigate", |r| {
+        r.navigate = Some(url.to_owned());
+        r.redirect = None;
+    });
 }

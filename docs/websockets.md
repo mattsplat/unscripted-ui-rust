@@ -85,6 +85,38 @@ When it's back, the page sends its topics again, `#[on("online")]` actions run, 
 `#[on(changed = ...)]` action runs once, in case it missed something. What was `publish`ed in
 between is lost.
 
+## When a page leaves
+
+A server function called over the socket can ask to hear when that page's socket closes, with
+`unscripted_ui::on_disconnect`: the page was closed or reloaded, went offline, or navigated away
+without `u-navigate`. Use it to undo what the call set up for that page, such as its place in an
+online list:
+
+```rust
+#[server]
+pub async fn join(room: String, name: String) -> Result<(), ServerError> {
+    server::add_member(&room, &name);
+    unscripted_ui::changed(format!("rooms.{room}"));
+    unscripted_ui::on_disconnect(move || {
+        server::remove_member(&room, &name);
+        unscripted_ui::changed(format!("rooms.{room}"));
+    });
+    Ok(())
+}
+```
+
+- **It runs once, when the socket closes,** on the server, in the socket's task: keep it quick,
+  and spawn anything slow. Register as many as you like; they run in order. If the socket closed
+  while the call ran, it runs at once.
+- **Over a `POST` there's no connection to watch.** With `Ui::new()`, or for a call sent while
+  the socket was down, the cleanup is dropped without running, and `on_disconnect` returns
+  `false` (`true` when it will run). So expire what pages set up some other way too, such as with
+  a ping and a timeout, unless the app always uses the socket.
+- **A page that reconnects is a new socket.** Its cleanups ran when the old one closed, so set up
+  again in an `#[on("online")]` action.
+- A connection that drops silently closes only when the server notices, which can take a while
+  (see the limits below).
+
 ## Private topics
 
 Topics matching a pattern given to `Ui::private` are heard only when your check says so:
@@ -102,9 +134,6 @@ and a refused topic isn't sent to that socket. See
 
 ## Limits
 
-- **The server isn't told when a socket closes.** There's no hook for "this page left", so
-  something like an online list has to expire members that stop calling, as the demo's
-  encrypted chat does with a ping and a timeout.
 - **One process.** `changed` and `publish` reach the sockets connected to this server process.
   Behind a load balancer with several servers, each one's pages only hear that server. There's
   no shared bus yet.

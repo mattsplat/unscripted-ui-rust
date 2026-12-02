@@ -144,10 +144,12 @@ pub async fn save_count(count: i64) -> Result<i64, ServerError> {
     `unscripted_ui::mount`, `page::<C>` or a lazy child. It's left out of the browser build, so
     it can use the database. It may return `Result<(), ServerError>`.
   - `fn updated(&mut self, field: &str)`, or `async fn`, runs **in the browser** after `u-model`
-    changes a field: a live search calls a server function from here.
+    changes a field, with its path (`"form.email"`): a live search calls a server function from
+    here.
 - **Errors.** An action that returns a `ServerError` with field errors (`ServerError::invalid`,
   Laravel's validation, or `unscripted_ui::validate(&form, "form")`) shows them with
-  `error("field")`. A `5xx` shows in a panel over the page; other errors go to the console.
+  `error("field")`. Typing in a field clears that field's errors only. A `5xx` shows in a panel
+  over the page; other errors go to the console.
 - **`u-model`** sets a field as you type (`.lazy` when the field is left, `.number`, `.boolean`).
   Browsers refill inputs when a page is reloaded, after the component has filled them: put
   `autocomplete="off"` where that matters.
@@ -155,8 +157,9 @@ pub async fn save_count(count: i64) -> Result<i64, ServerError> {
   `is_offline()` is true: keep what the user did and let them try again. `#[on("offline")]` and
   `#[on("online")]` actions hear when the page loses and finds the server; `u-offline` elements
   show only while it's lost.
-- **In actions:** `unscripted_ui::redirect(url)`, `navigate(url)` (as `u-navigate` does),
-  `dispatch(name, payload)` and `dispatch_to::<C>(name, payload)`.
+- **In actions and server functions:** `unscripted_ui::redirect(url)`, `navigate(url)` (as
+  `u-navigate` does), `dispatch(name, payload)` and `dispatch_to::<C>(name, payload)`. From a
+  server function they go back with its answer, and the page applies them when it arrives.
 - Templates escape every value, as Laravel's views do.
 
 ## Server functions
@@ -227,7 +230,8 @@ A template holds other components with `component(...)`:
   loop a `key`.
 - **`$parent.action(...)`** in a child's template calls the parent.
 - **`lazy=true`** mounts the child on the server once its placeholder is on screen, with its
-  `mount` hook: right for slow components. A child mounted straight from a template doesn't run
+  `mount` hook: right for slow components. Like a `#[server]` function, its `mount` hook can be
+  called by anyone, so it checks its input. A child mounted straight from a template doesn't run
   `mount`: a template can't wait.
 
 ## Pages
@@ -246,8 +250,8 @@ let counter = unscripted_ui::render(&Counter::default())?;
 ```
 
 `{{ component("name", {...}) }}` works in your page views too. **`#[url]` fields** are read from
-the query string on the server, as the type their default has, and the browser keeps the address
-bar in step as they change.
+the query string on the server, read to fit the field (`Option<u32>` takes `?page=2`), lazy
+children's too, and the browser keeps the address bar in step as they change.
 
 ## Uploads
 
@@ -266,9 +270,10 @@ pub async fn keep(photo: Upload) -> Result<String, ServerError> {
 ```
 
 The upload is an encrypted token only the server can open, so a page can't point it at another
-file; `verified_size` and `verified_content_type` come from it. Waiting files stay in
-`unscripted-tmp/` on the default disk until stored: delete old ones on a schedule, and consider a
-rate limit on `/unscripted/upload`.
+file; `verified_size` and `verified_content_type` come from it, and it works only in the session
+that uploaded it. Waiting files wait in `unscripted-tmp/` on the default disk until stored, and
+ones left for a day are deleted as later uploads come. Consider a rate limit on
+`/unscripted/upload`.
 
 ## Streaming
 
@@ -288,7 +293,7 @@ work.
 |---|---|
 | `u-on:<event>="action"` | Calls the action: `click`, `submit`, `input`, `change`, `keydown`, `keyup`, `focus`, `blur`, `dblclick`. Modifiers: `.prevent`, `.stop`, `.self`, `.once`, `.window`, `.outside`, keys, `.ctrl`, `.shift`, `.alt`, `.meta` |
 | `u-model="field"` | Binds an input to a field (or a path, like `form.title`); on a file input, uploads |
-| `u-loading="action"` | Shown while that action (or upload, by field) runs. `.remove` hides instead, `.delay` waits 200 ms |
+| `u-loading="action"` | Shown while that action (or upload or `updated` hook, by field) runs. `.remove` hides instead, `.delay` waits 200 ms |
 | `u-offline` | Shown while the page can't reach the server |
 | `u-stream="name"` | Where `stream("name", ...)` sends text |
 | `u-key`, `u-ignore`, `u-transition` | Keeps list items matched, leaves an element alone, fades elements in and out |
@@ -296,8 +301,8 @@ work.
 | `u-navigate`, `u-persist` | Navigates without a full load; keeps an element across pages |
 
 Actions the page knows: `$refresh`, `$set('field', value)`, `$parent.action(...)`,
-`$dispatch(...)` and `$dispatchTo(...)`. While a form's submit action runs, its buttons are
-disabled and its fields read-only. A `419` asks to reload the page.
+`$dispatch(...)` and `$dispatchTo(...)`. While a form's submit action runs, its text fields
+are read-only and its buttons and other controls disabled. A `419` asks to reload the page.
 
 ## Testing
 
@@ -325,7 +330,10 @@ There are also `assert_dont_see`, `assert_dispatched_with`, `assert_not_dispatch
 
 `example/` has two pages, linked with `u-navigate`: a counter and a chat on `/`, and a lab on `/lab`
 with a search kept in the URL, a reactive child, a lazy child, uploads, streaming, form locking,
-a redirect and the error panel. Open it in two tabs.
+a redirect and the error panel. `/probe` and `/probe/two` exercise the page's side: clicks
+before the wasm starts, a lazy child with a `<p>` root, form locking, `u-model.number`, the caret,
+`u-loading` for work in the browser, and a component in a `u-persist` element. Open it in two
+tabs.
 
 ```sh
 cd example
@@ -342,7 +350,7 @@ UNSCRIPTED_SOCKET=1 cargo run   # the socket
   waits its turn.
 - **`publish` and `changed` reach this server process's pages.** Several servers would need a
   shared bus, such as Redis; not yet.
-- **The wasm is about 300 KB gzipped** for the example's six components. `build-wasm.sh` shrinks
+- **The wasm is about 330 KB gzipped** for the example's six components. `build-wasm.sh` shrinks
   it with `wasm-opt` when Binaryen is installed.
 - **The morph is simple:** it matches elements by `u-key`, `u-id` or `id`, else by position.
 - Version 1's `u-dirty` and Echo broadcasts aren't here: `u-model` sets state at once, and

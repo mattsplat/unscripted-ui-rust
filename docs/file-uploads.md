@@ -84,26 +84,32 @@ Pass the `Upload` to a `#[server]` function, which can read it, check it and sto
 |---|---|
 | `verified_size()?` | The size in bytes, from the server's own record |
 | `verified_content_type()?` | The type detected from the file's first bytes at upload, such as `image/png`; `None` for a format that isn't recognised, such as plain text |
-| `bytes().await?` | The whole file, read into memory. Laravel for Rust reads up to 8 MiB this way: a larger file fails |
+| `bytes().await?` | The whole file, read into memory, whatever its size (the upload route limits that) |
 | `store("dir").await?` | Moves it into `dir` on the default disk, under the random name it waited under, and returns the new path |
 | `store_as("dir", "name").await?` | Moves it to `dir/name` on the default disk, and returns that path |
 
-Each fails with a `ServerError`: a token this server didn't make is a `422`. Don't pass
+Each fails with a `ServerError`: a token this server didn't make, or one uploaded in another
+session, is a `422`. Don't pass
 `photo.name` to `store_as` unchecked: it's whatever the browser said.
 
 ## Limits and safety
 
 - **The token is encrypted** with the app's key, and holds where the file waits and its real size
   and type, so a page can't point an upload at another file or change what `verified_size` says.
-  It isn't tied to the session or user that uploaded it: anyone holding a token can pass it to
-  your server functions. Check who's asking there, with `unscripted_ui::request()`, as for any
+- **The token is tied to the session that uploaded it.** It holds the session's ID, and only a
+  call in the same session can use it, over a `POST` or the socket (whose session is the
+  handshake's). Someone else who gets hold of a token can't claim the file. Logging in or out
+  gives the session a new ID, so an upload made before that can't be used after: upload again.
+  Still check who's asking in your server function, with `unscripted_ui::request()`, as for any
   call.
 - **`/unscripted/upload` takes any file of any type.** The checks belong in your server function.
 - **Size.** The upload route sets no limits of its own, so Laravel for Rust's apply: a multipart
   upload of up to 16 MB in all (`LimitUploads`), and a JSON body of up to 2 MB (`LimitBody`) for
   `#[server]` calls. A larger upload fails with `413`. To allow more, raise the app's limits.
-- **Waiting files stay** in `unscripted-tmp/` on the default disk until they're stored. Nothing
-  deletes them: delete old ones on a schedule, and consider a rate limit on `/unscripted/upload`.
+- **Waiting files are cleaned up.** They wait in `unscripted-tmp/` on the default disk, in a
+  directory for the hour they came, until they're stored. Each upload deletes the directories
+  more than a day old, so there's no job to schedule: an upload not stored within a day is gone.
+  Consider a rate limit on `/unscripted/upload`.
 - `store` moves the file, so a second `store` of the same upload fails.
 - Uploading needs the network. Offline, it fails as above.
 

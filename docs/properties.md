@@ -95,20 +95,19 @@ pub struct Search {
 }
 ```
 
-- **On the server,** `page::<C>` and `mount::<C>` read the field from the query string, by its
-  name, before `mount` runs, so `mount` can load the matching results. A number field takes
-  `?page=2`, a `bool` takes `1` or `true`, a `String` takes the text, and a `Vec` or a struct
-  takes JSON. A value that doesn't parse, such as `?page=abc`, leaves the default.
+- **On the server,** `page::<C>`, `mount::<C>` and a [lazy child](server-rendering.md#lazy-components)
+  read the field from the query string, by its name, before `mount` runs, so `mount` can load the
+  matching results. The text is read to fit the field: a number field takes `?page=2`, a `bool`
+  takes `1` or `true` (anything else is `false`), a `String` takes the text, and a `Vec` or a
+  struct takes JSON. An `Option` of any of them works the same way (`Option<u32>` takes
+  `?page=2`). A value that doesn't fit, such as `?page=abc`, leaves the default.
 - **In the browser,** the address bar follows the field as it changes, with
   `history.replaceState`. An empty string, `false` or `none` is left out of the address.
 
 Limits:
 
-- An `Option` field is read as text, so only `Option<String>` works with `#[url]`. An
-  `Option<u32>` fails the whole page with a 500 when its parameter is in the address. Give a
-  number a default instead (`page: u32`, with `0` meaning "none").
-- Only components mounted with `page::<C>` or `mount::<C>` read it. A child from `component(...)`
-  in a template or a view, lazy or not, starts without it.
+- Only components mounted with `page::<C>`, `mount::<C>` or as a lazy child read it. A child from
+  `component(...)` without `lazy=true`, in a template or a view, starts without it.
 
 ## From a parent
 

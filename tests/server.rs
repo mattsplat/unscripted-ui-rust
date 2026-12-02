@@ -30,6 +30,14 @@ pub async fn user_agent() -> Result<Option<String>, ServerError> {
     Ok(unscripted_ui::request().header("user-agent").map(str::to_owned))
 }
 
+/// Set when a socket that called `watch` closed.
+static LEFT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[server]
+pub async fn watch() -> Result<bool, ServerError> {
+    Ok(unscripted_ui::on_disconnect(|| LEFT.store(true, std::sync::atomic::Ordering::SeqCst)))
+}
+
 #[server]
 pub async fn fails() -> Result<(), ServerError> {
     Err(laravel::abort_with(403, "Not you.").into())
@@ -134,4 +142,48 @@ async fn templates_escape_what_they_show(_app: Application) {
     let html = unscripted_ui::render(&Greeter { name: "<script>alert(1)</script>".into() }).unwrap().into_string();
     assert!(!html.contains("<script>"), "{html}");
     assert!(html.contains("&lt;script&gt;"), "{html}");
+}
+
+#[laravel::test(app = create)]
+async fn on_disconnect_does_nothing_over_a_post(app: Application) {
+    app.post("/unscripted/call").json(call("watch", json!([]))).await.assert_json(json!({ "ok": false }));
+}
+
+#[laravel::test(app = with_socket)]
+async fn on_disconnect_runs_when_the_socket_closes(app: Application) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app.into_router()).await });
+
+    let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let handshake = format!(
+        "GET /unscripted/socket HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    );
+    socket.write_all(handshake.as_bytes()).await.unwrap();
+    let mut buffer = vec![0; 4096];
+    let read = socket.read(&mut buffer).await.unwrap();
+    let answer = String::from_utf8_lossy(&buffer[..read]).to_string();
+    assert!(answer.starts_with("HTTP/1.1 101"), "{answer}");
+
+    // A text frame, masked as a browser's are.
+    let call = json!({ "id": 1, "call": "server::watch", "args": [] }).to_string();
+    let mask = [1u8, 2, 3, 4];
+    let mut frame = vec![0x81, 0x80 | u8::try_from(call.len()).unwrap()];
+    frame.extend(mask);
+    frame.extend(call.bytes().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+    socket.write_all(&frame).await.unwrap();
+    let read = socket.read(&mut buffer).await.unwrap();
+    let reply = String::from_utf8_lossy(&buffer[..read]).to_string();
+    assert!(reply.contains(r#""ok":true"#), "{reply}");
+    assert!(!LEFT.load(std::sync::atomic::Ordering::SeqCst), "not until the socket closes");
+
+    drop(socket);
+    for _ in 0..200 {
+        if LEFT.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("the cleanup didn't run when the socket closed");
 }

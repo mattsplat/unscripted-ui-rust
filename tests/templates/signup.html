@@ -1,0 +1,1 @@
+<form>{% if error("form.username") %}<p class="error">{{ error("form.username") }}</p>{% endif %}{% if error("form.email") %}<p class="error">{{ error("form.email") }}</p>{% endif %}<script type="application/json">{{ seen|tojson }}</script>{% for path in seen %}{% if loop.index > 2 %}{% break %}{% endif %}<i>{{ path }}</i>{% endfor %}{% include "tag" %}</form>

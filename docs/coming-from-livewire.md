@@ -22,7 +22,7 @@ working offline. When you need the server (a database, an email, a secret), you 
 | Server code | Any method, with the component's state | Only `#[server]` functions, which get only their arguments |
 | State | Sent to the server with each request, checksummed | Stays in the browser |
 | Offline | Actions fail | Actions work; only server calls fail |
-| First load | Light | Your components' `.wasm`, about 300 KB gzipped for six components, then cached |
+| First load | Light | Your components' `.wasm`, about 330 KB gzipped for six components, then cached |
 
 ### What follows from that
 

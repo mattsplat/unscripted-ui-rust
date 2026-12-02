@@ -73,7 +73,8 @@ From then on the state lives in the wasm.
    MiniJinja, and hands the HTML and the new state back with `Unscripted.render`.
 4. `ui.js` morphs the HTML into the page and puts the state into `u-model` inputs.
 
-`u-model` is the same, with `"kind": "set"`, followed by the `updated` hook.
+`u-model` is the same, with `"kind": "set"`: the field is set, the `updated` hook runs with its
+path, and the component renders once.
 
 ## Rendering and morphing
 
@@ -86,7 +87,9 @@ are matched by `u-key`, `u-id` or `id`, and otherwise by position, so give list 
   morph skips, so a parent's render doesn't touch its children's elements.
 - `u-ignore` leaves an element and everything in it alone.
 - A focused `u-model` input isn't overwritten while what was typed in it hasn't reached the
-  state yet.
+  state yet, nor while what's typed already means the state's value (`4.` for `u-model.number`).
+  When it is, as when another tab's edit arrives, the caret and selection stay with the text
+  around them, and a textarea keeps its scroll.
 - Elements with `u-transition` fade in and out.
 
 ## Actions one at a time
@@ -113,9 +116,11 @@ In the browser build, a `#[server]` function's body becomes a call:
    middleware would trim strings and turn `""` into `null` otherwise).
 3. The server finds the function by name, reads each argument into its type (a `422` if one
    doesn't fit), runs it with `unscripted_ui::request()` set to the request, and answers
-   `{"id": 7, "ok": 3}` or `{"id": 7, "err": {...}}`.
+   `{"id": 7, "ok": 3}` or `{"id": 7, "err": {...}}`, with `"effects"` if the function called
+   `dispatch`, `dispatch_to`, `redirect` or `navigate`.
 4. `ui.js` hands the answer to the wasm, which wakes the waiting action with `Ok(T)` or a
-   `ServerError`. If the server can't be reached, it's a `ServerError` with status 0.
+   `ServerError`, then applies the effects. If the server can't be reached, it's a
+   `ServerError` with status 0.
 
 Over a `POST`, [streamed text](streaming.md) comes with the answer; over the socket, it comes as
 it's sent. `changed` and `publish` reach pages by polling `/unscripted/changes` or down the
@@ -135,22 +140,23 @@ All in the `web` group:
 
 ## Limits
 
-- **The wasm's size.** The example's six components come to about 300 KB gzipped, plus the
+- **The wasm's size.** The example's six components come to about 330 KB gzipped, plus the
   runtime. `scripts/build-wasm.sh` shrinks it with `wasm-opt` when Binaryen is installed. Each
   dependency you add to the browser build adds to it.
-- **Nothing works until the wasm starts.** The page shows the server's HTML at once, but clicks
-  and typing before the wasm has started are lost. [`u-navigate`](navigation.md) keeps it running
-  on later pages.
+- **Nothing responds until the wasm starts.** The page shows the server's HTML at once; clicks
+  and typing before the wasm has started wait, and reach their components once it has.
+  [`u-navigate`](navigation.md) keeps it running on later pages.
 - **State is visible and editable** in the browser, private fields included. See
   [Security](security.md).
 - **State goes through JSON,** and through JavaScript's numbers on the way: integers beyond 2^53
   lose precision, in state and in server answers. `usize` is 32 bits in the browser.
 - **Synchronous work blocks the page.** The wasm runs on the browser's main thread, so a long
-  loop in an action freezes the page until it ends. There's no worker thread to move it to.
+  loop in an action freezes the page until it ends. There's no worker thread to move it to. A
+  `u-loading` that names the action is painted before it starts (see
+  [Loading states](loading-states.md#work-in-the-browser-that-takes-a-while)).
 - **One action at a time per component,** and no render until it finishes (see above).
 - **Broadcasting is one process.** `changed` and `publish` reach the pages of this server
   process only; there's no shared bus such as Redis yet.
-- **The socket's server isn't told when a page leaves.** There's no disconnect hook.
 - **The wasm and the server must match.** Server functions are called by name with JSON
   arguments, so a page still running an old wasm after a deploy can call a function that's been
   renamed (`404`) or changed (`422`). `unscripted_scripts("/app.wasm")` uses the path you give;

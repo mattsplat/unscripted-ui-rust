@@ -126,12 +126,14 @@ payload and let each child check it.
 {{ component("weather", {"city": city}, lazy=true, placeholder="Loading weather…") }}
 ```
 
-A lazy child renders as its placeholder text. Once that's on screen, the browser asks the server
+A lazy child renders as its placeholder (text, or HTML marked `|safe`). Once that's on screen, the browser asks the server
 to mount the child (its `Default`, the props, then its [`mount` hook](lifecycle-hooks.md#mount)),
 then starts it with the state that comes back. It suits slow components, and ones far down the
 page.
 
 - It needs the server: offline, the placeholder stays, and the console says why.
+- It must be in HTML the server rendered: the server mounts only what it rendered a placeholder
+  for. See [Server rendering](server-rendering.md#lazy-components).
 - A child without `lazy=true` never runs `mount`, on the server or in the browser: a template
   can't wait.
 

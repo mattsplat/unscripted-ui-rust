@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use unscripted_ui::{Component, ServerError, Upload, actions, server};
 
-unscripted_ui::start!(Counter, Chat, Stats, Lab, Badge, Weather);
+unscripted_ui::start!(Counter, Chat, Stats, Lab, Badge, Weather, Probe, Ticker, Tally);
 
 // ---- Counter: browser actions, a server call, `changed` and `publish` ------------------------
 
@@ -298,6 +298,104 @@ impl Weather {
     async fn mount(&mut self) {
         server::sleep(400).await;
         self.forecast = format!("sunny, {} letters of sunshine", self.city.len());
+    }
+}
+
+// ---- Probe: the page-side behaviours, one per card (`/probe` and `/probe/two`) ---------------
+
+#[derive(Serialize, Deserialize, Default, Component)]
+#[component(template = "templates/probe.html", layout = "layouts.probe")]
+pub struct Probe {
+    clicks: u32,
+    pub text: String,
+    pub amount: Option<f64>,
+    pub agree: bool,
+    pub size: String,
+    pub color: String,
+    saved: String,
+    pub query: String,
+    searched: u32,
+    crunched: u32,
+    /// Shows a lazy child the server never rendered.
+    pub weather: bool,
+}
+
+#[actions]
+impl Probe {
+    /// After `u-model` sets `query`: slow work in the browser, for `u-loading="query"`.
+    fn updated(&mut self, field: &str) {
+        if field == "query" {
+            busy_work(400);
+            self.searched += 1;
+        }
+    }
+
+    pub fn click(&mut self) {
+        self.clicks += 1;
+    }
+
+    pub async fn save_slowly(&mut self) -> Result<(), ServerError> {
+        self.saved = slow_echo(format!("{} {} {}", self.agree, self.size, self.color)).await?;
+        Ok(())
+    }
+
+    /// Slow work in the browser, for `u-loading="crunch"`.
+    pub fn crunch(&mut self) {
+        busy_work(600);
+        self.crunched += 1;
+    }
+
+    /// As another tab's edit would arrive: the text changes under the caret.
+    #[on("probe:edit")]
+    pub fn edited(&mut self, text: String) {
+        self.text = text;
+    }
+}
+
+/// Keeps the browser's thread busy for about `ms` milliseconds.
+fn busy_work(ms: u64) {
+    let mut x = 0u64;
+    for i in 0..ms * 1_000_000 {
+        x = std::hint::black_box(x.wrapping_add(i));
+    }
+    std::hint::black_box(x);
+}
+
+/// A lazy child whose root is a `<p>`, with `u-init`, `u-poll` and a `.window` handler.
+#[derive(Serialize, Deserialize, Default, Component)]
+#[component(template = "templates/ticker.html")]
+pub struct Ticker {
+    inits: u32,
+    ticks: u32,
+    keys: u32,
+}
+
+#[actions]
+impl Ticker {
+    pub fn started(&mut self) {
+        self.inits += 1;
+    }
+
+    pub fn tick(&mut self) {
+        self.ticks += 1;
+    }
+
+    pub fn key(&mut self) {
+        self.keys += 1;
+    }
+}
+
+/// In the probe layout, inside a `u-persist` element: it should keep working across pages.
+#[derive(Serialize, Deserialize, Default, Component)]
+#[component(template = "templates/tally.html")]
+pub struct Tally {
+    count: u32,
+}
+
+#[actions]
+impl Tally {
+    pub fn bump(&mut self) {
+        self.count += 1;
     }
 }
 

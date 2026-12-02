@@ -120,6 +120,27 @@ pub async fn delete_todo(id: u64) -> Result<Vec<Todo>, ServerError> {
   takes a page load before the socket sees it.
 - It also works in `mount` hooks. Anywhere else, it panics.
 
+## Telling the page
+
+`unscripted_ui::dispatch`, `dispatch_to`, `redirect` and `navigate` work in a server function
+too, as in Livewire:
+
+```rust
+#[server]
+pub async fn publish_post(id: u64) -> Result<(), ServerError> {
+    // ...
+    unscripted_ui::dispatch("post-published", id);
+    unscripted_ui::navigate(&format!("/posts/{id}"));
+    Ok(())
+}
+```
+
+They're collected while the function runs and sent back with its answer, whether it succeeds or
+fails, over a `POST` or the socket. When the answer arrives, the waiting action carries on, then
+the page's listeners hear the events (and `window` gets them, as an action's would), then the
+page goes to the URL. In a `mount` hook for the first page load there's no page yet, so they're
+ignored, and the log says so.
+
 ## Validation
 
 A validation failure is a `ServerError` with field errors. The action's template shows them with

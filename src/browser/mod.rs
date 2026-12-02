@@ -246,10 +246,14 @@ fn heard(text: &str) {
         }
         "lazy" => lazy(&message),
         "page" => {
-            INSTANCES.with(|i| i.borrow_mut().clear());
+            // Components carried over in a `u-persist` element keep running; the rest have gone.
+            let kept: HashSet<&str> = message["kept"].as_array().into_iter().flatten().filter_map(Json::as_str).collect();
+            INSTANCES.with(|i| i.borrow_mut().retain(|instance| kept.contains(instance.id.as_str())));
             mount_roots(&message["roots"].to_string());
         }
-        state @ ("online" | "offline") => deliver(state, Json::Null, None, true),
+        // Not echoed to `window`: the browser fires its own `online` and `offline` there, which
+        // ui.js listens to.
+        state @ ("online" | "offline") => deliver(state, Json::Null, None, false),
         _ => {}
     }
 }
@@ -321,10 +325,11 @@ fn pump(instance: &Rc<Instance>) {
                     console_error(error);
                 }
                 instance.sets.set(instance.sets.get() + 1);
-                render(instance);
-                // The `updated` hook, if the component has one, with the top-level field.
-                let field = path.split('.').next().unwrap_or_default().to_owned();
-                instance.queue.borrow_mut().push_front(Event::Call("$updated".into(), vec![field.into()]));
+                // The user is fixing this field: its own errors go, the others' stay.
+                crate::clear_errors(&mut instance.errors.borrow_mut(), &path);
+                // The `updated` hook, if the component has one, with the whole path. The
+                // component renders once, after it.
+                instance.queue.borrow_mut().push_front(Event::Call("$updated".into(), vec![path.into()]));
             }
             Event::Props(props) => {
                 for (field, value) in props {
@@ -336,16 +341,21 @@ fn pump(instance: &Rc<Instance>) {
             }
             Event::Call(method, _) if method == "$refresh" => render(instance),
             Event::Call(method, args) => {
+                let hook = method == "$updated";
+                // What `u-loading` names: the action, or for the `updated` hook, the top-level
+                // field (as ui.js names it when it shows the loading state first).
+                let busy = if hook {
+                    args.first().and_then(Json::as_str).unwrap_or_default().split('.').next().unwrap_or_default().to_owned()
+                } else {
+                    method.clone()
+                };
                 // `running` keeps a second action from starting while one holds the component.
                 let Some(action) = instance.component.dispatch(method.clone(), args) else {
                     console_error(format!("{method}: the component is busy"));
                     continue;
                 };
                 instance.running.set(true);
-                let hook = method == "$updated";
-                if !hook {
-                    let _ = ui().call("busy", &[instance.id.as_str().into(), method.as_str().into(), true.into()]);
-                }
+                let _ = ui().call("busy", &[instance.id.as_str().into(), busy.as_str().into(), true.into()]);
                 let instance = instance.clone();
                 let root = instance.id.clone();
                 spawn(Rooted {
@@ -353,30 +363,27 @@ fn pump(instance: &Rc<Instance>) {
                     future: Box::pin(async move {
                         let result = action.await;
                         instance.running.set(false);
-                        if !hook {
-                            let _ = ui().call("busy", &[instance.id.as_str().into(), method.as_str().into(), false.into()]);
-                        }
-                        let quiet = match result {
-                            Ok(()) => {
-                                instance.errors.borrow_mut().clear();
-                                false
-                            }
-                            // A component without an `updated` hook: nothing to do.
-                            Err(error) if hook && error.status == 404 => true,
-                            Err(error) if !error.errors.is_empty() => {
-                                *instance.errors.borrow_mut() = error.errors;
-                                false
-                            }
+                        let _ = ui().call("busy", &[instance.id.as_str().into(), busy.as_str().into(), false.into()]);
+                        // The `updated` hook leaves other fields' errors alone, unless it has its
+                        // own to show: typing in one field mustn't wipe the server's errors on
+                        // another.
+                        match result {
+                            Ok(()) if hook => {}
+                            Ok(()) => instance.errors.borrow_mut().clear(),
+                            // A component without an `updated` hook: the set just renders.
+                            Err(error) if hook && error.status == 404 => {}
+                            Err(error) if !error.errors.is_empty() => *instance.errors.borrow_mut() = error.errors,
                             Err(error) => {
-                                instance.errors.borrow_mut().clear();
+                                if !hook {
+                                    instance.errors.borrow_mut().clear();
+                                }
                                 if error.status >= 500 {
                                     let _ = ui().call("failed", &[f64::from(error.status).into(), error.message.as_str().into()]);
                                 }
                                 console_error(format!("{method}: {error}"));
-                                false
                             }
-                        };
-                        if !quiet && find(&instance.id).is_some() {
+                        }
+                        if find(&instance.id).is_some() {
                             render(&instance);
                         }
                         pump(&instance);
@@ -504,7 +511,7 @@ pub(crate) fn child(child: Child) -> Result<String, String> {
             escape(&child.props.to_string()),
             escape(&key),
             escape(&parent_id),
-            escape(child.placeholder.as_deref().unwrap_or_default()),
+            child.placeholder.as_deref().unwrap_or_default(),
         ));
     }
 
@@ -529,12 +536,14 @@ fn lazy(message: &Json) {
     let props = serde_json::from_str::<Json>(message["props"].as_str().unwrap_or("null")).unwrap_or(Json::Null);
     let parent = message["parent"].as_str().map(str::to_owned);
     let key = message["key"].as_str().map(str::to_owned);
+    // The page's query string, for `#[url]` fields.
+    let query = message["query"].clone();
     spawn(async move {
         let Some((name, mount, ..)) = kind_named(&name) else {
             console_error(format!("this page's .wasm has no component called `{name}`"));
             return;
         };
-        let state: Result<Json, ServerError> = call("unscripted::mount", vec![name.into(), props]).await;
+        let state: Result<Json, ServerError> = call("unscripted::mount", vec![name.into(), props, query]).await;
         match state.map_err(|e| e.to_string()).and_then(mount) {
             Ok(component) => {
                 let instance = new_instance(id, name, component, parent, key);
@@ -625,6 +634,21 @@ fn settle(id: u64, message: &Json) {
     };
     if let Some(waker) = waker {
         waker.wake();
+    }
+    effects(&message["effects"]);
+}
+
+/// What the server function asked for with `dispatch`, `dispatch_to`, `redirect` or `navigate`,
+/// applied once its answer is in: `{"dispatches": [{"name", "payload", "to"}], "redirect": url}`
+/// or `"navigate": url`.
+fn effects(effects: &Json) {
+    for event in effects["dispatches"].as_array().into_iter().flatten() {
+        deliver(event["name"].as_str().unwrap_or_default(), event["payload"].clone(), event["to"].as_str(), true);
+    }
+    if let Some(url) = effects["redirect"].as_str() {
+        redirect(url);
+    } else if let Some(url) = effects["navigate"].as_str() {
+        navigate(url);
     }
 }
 

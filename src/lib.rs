@@ -64,8 +64,8 @@ pub mod testing;
 pub use browser::{dispatch, dispatch_to, navigate, redirect};
 #[cfg(not(target_arch = "wasm32"))]
 pub use server::{
-    Ui, changed, changed_to_others, dispatch, dispatch_to, mount, navigate, page, publish, publish_to_others, redirect,
-    render, request, stream, validate,
+    Ui, changed, changed_to_others, dispatch, dispatch_to, mount, navigate, on_disconnect, page, publish, publish_to_others,
+    redirect, render, request, stream, validate,
 };
 
 /// The docs that ship with this version, as `(page, markdown)` pairs: `README` (the index, whose
@@ -126,6 +126,21 @@ macro_rules! start {
 
 /// A struct the page shows and the browser runs. Derive it with `#[derive(Component)]` and
 /// `#[component(template = "...")]`.
+///
+/// Its template gets `error("field")` and `errors` for the field errors, so a field can't be
+/// called `error` or `errors`:
+///
+/// ```compile_fail
+/// # use serde::{Deserialize, Serialize};
+/// # use unscripted_ui::{Component, actions};
+/// #[derive(Serialize, Deserialize, Default, Component)]
+/// #[component(template = "tests/templates/tag.html")]
+/// pub struct Signup {
+///     pub error: String, // a component can't have a field called `error`
+/// }
+/// # #[actions]
+/// # impl Signup {}
+/// ```
 pub trait Component: Actions + Serialize + DeserializeOwned + Default + Send + 'static {
     /// Its name on the page, in `u-component`, and in `component("...")`.
     const NAME: &'static str;
@@ -288,8 +303,10 @@ pub(crate) fn component_function(
     let fail = |message: String| minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, message);
     let key: Option<minijinja::Value> = kwargs.get("key")?;
     let lazy: Option<bool> = kwargs.get("lazy")?;
-    let placeholder: Option<String> = kwargs.get("placeholder")?;
+    let placeholder: Option<minijinja::Value> = kwargs.get("placeholder")?;
     kwargs.assert_all_used()?;
+    // HTML when the template marks it safe (`placeholder=html|safe`), text otherwise.
+    let placeholder = placeholder.map(|p| if p.is_safe() { p.to_string() } else { escape(&p.to_string()) });
     let props = props.as_ref().map(value_to_json).unwrap_or(Json::Null);
     let child = Child { name, props, key: key.map(|k| k.to_string()), lazy: lazy.unwrap_or(false), placeholder };
     #[cfg(target_arch = "wasm32")]
@@ -353,6 +370,7 @@ pub(crate) struct Child {
     pub(crate) props: Json,
     pub(crate) key: Option<String>,
     pub(crate) lazy: bool,
+    /// What a lazy child shows until it loads, as HTML: escaped already unless marked safe.
     pub(crate) placeholder: Option<String>,
 }
 
@@ -386,10 +404,24 @@ pub(crate) fn preload(templates: impl Iterator<Item = (&'static str, &'static st
     });
 }
 
+/// Removes the field errors for `path` and for paths under it: the user has just changed it.
+pub(crate) fn clear_errors(errors: &mut BTreeMap<String, Vec<String>>, path: &str) {
+    errors.retain(|field, _| field != path && !field.strip_prefix(path).is_some_and(|rest| rest.starts_with('.')));
+}
+
 /// Renders a component's template with its state, and `errors` for `error("field")`.
 pub(crate) fn render_template<C: Component>(component: &C, errors: &BTreeMap<String, Vec<String>>) -> Result<String, String> {
     let mut context = serde_json::to_value(component).map_err(|e| format!("{} can't be serialized: {e}", C::NAME))?;
     if let Json::Object(map) = &mut context {
+        // `derive(Component)` refuses these field names; a `#[serde(rename)]` can still make them.
+        for taken in ["error", "errors"] {
+            if map.contains_key(taken) {
+                return Err(format!(
+                    "{} has a field called `{taken}`, which its template can't see: `error(\"field\")` and `errors` are the field errors. Rename the field",
+                    C::NAME
+                ));
+            }
+        }
         map.insert("errors".into(), serde_json::to_value(errors).unwrap_or_default());
     }
     if TEMPLATES.with(|t| t.borrow().get_template(C::NAME).is_err()) {
@@ -509,5 +541,13 @@ mod tests {
         set_path(&mut state, "items.0.n", 2.into());
         set_path(&mut state, "items.5.n", 2.into());
         assert_eq!(state, serde_json::json!({ "form": { "title": "Hi" }, "items": [{ "n": 2 }] }));
+    }
+
+    #[test]
+    fn setting_a_field_clears_its_own_errors_only() {
+        let mut errors: BTreeMap<String, Vec<String>> =
+            ["form", "form.title", "form.titles", "form.title.0", "name"].iter().map(|f| ((*f).to_owned(), vec!["bad".to_owned()])).collect();
+        clear_errors(&mut errors, "form.title");
+        assert_eq!(errors.keys().collect::<Vec<_>>(), ["form", "form.titles", "name"]);
     }
 }
