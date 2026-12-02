@@ -68,6 +68,22 @@ pub use server::{
     render, request, stream, validate,
 };
 
+/// The docs that ship with this version, as `(page, markdown)` pairs: `README` (the index, whose
+/// `## Section` lists of `- [Title](page.md)` links are the table of contents) and one entry
+/// per page. An app can serve them, so its docs always match the version it runs.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn docs() -> &'static [(&'static str, &'static str)] {
+    macro_rules! pages {
+        ($($page:literal),* $(,)?) => { &[$(($page, include_str!(concat!("../docs/", $page, ".md")))),*] };
+    }
+    pages![
+        "README", "quickstart", "installation", "coming-from-livewire", "components", "properties", "actions",
+        "server-functions", "forms", "events", "lifecycle-hooks", "nested-components", "loading-states", "polling",
+        "file-uploads", "streaming", "navigation", "live-updates", "server-rendering", "websockets", "offline",
+        "security", "testing", "how-it-works", "reference",
+    ]
+}
+
 #[doc(hidden)]
 pub mod __private {
     pub use serde_json::Value as Json;

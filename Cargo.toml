@@ -6,7 +6,7 @@ rust-version = "1.99"
 description = "Components for Laravel for Rust that run in the browser as WebAssembly, with #[server] functions over a two-way socket."
 license = "MIT"
 repository = "https://github.com/mattsplat/unscripted-ui-rust"
-include = ["src/**", "resources/**", "Cargo.toml", "README.md", "LICENSE"]
+include = ["src/**", "resources/**", "docs/**", "Cargo.toml", "README.md", "LICENSE"]
 
 [workspace]
 members = ["macros"]
