@@ -12,7 +12,7 @@ A Rust struct and a Jinja template, compiled to WebAssembly, with `#[server]` fu
 
 </div>
 
-> **Version 2, in progress.** Version 1 (tag [`v1`](https://github.com/mattsplat/unscripted-ui-rust/tree/v1))
+> **Version 2, in progress.** Version 1 ([last commit](https://github.com/mattsplat/unscripted-ui-rust/tree/a88ebd7))
 > ran components on the server, Livewire-style, and didn't work offline. Version 2 runs them in
 > the browser, like the PHP package [unscripted/ui-server](https://github.com/mattsplat/unscripted-ui-server)
 > does: actions work with no network, and only `#[server]` functions need the server.
