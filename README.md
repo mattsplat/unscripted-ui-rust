@@ -16,63 +16,112 @@ A Rust struct and a Jinja template, compiled to WebAssembly, with `#[server]` fu
 
 You need Rust 1.99 or later and a [Laravel for Rust](https://laravel.com/rust) app.
 
-1. **Create a components crate** next to your app. It's built twice: to wasm for the browser, and
-   natively for the server.
+### 1. Make a crate for your components
 
-   ```toml
-   [lib]
-   crate-type = ["cdylib", "rlib"]
+A **crate** is Rust's version of a Composer package, and its `Cargo.toml` is its
+`composer.json`. Your Laravel app is already a crate. Your components go in a second crate, in a
+folder inside your app.
 
-   [dependencies]
-   unscripted-ui = { git = "https://github.com/mattsplat/unscripted-ui-rust" }
-   serde = { version = "1", features = ["derive"] }
+They need a crate of their own because they're compiled twice:
 
-   # Only server functions and mount hooks use these, such as Laravel itself. The browser build never sees them.
-   [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-   laravel-rust = { version = "0.1", default-features = false, features = ["database-sqlite"] }
-   ```
+- **to WebAssembly, for the browser.** The page downloads it, and clicks and typing run your
+  Rust code in the browser, with no request to the server. This is what lets components work
+  offline.
+- **as part of your app, for the server.** The server uses it to render each page's first HTML,
+  run `mount` hooks, and answer the `#[server]` functions the browser calls.
 
-   List its components in `lib.rs` with `unscripted_ui::start!(Counter, Chat);`.
+The rest of your app can't go to the browser: it uses files, sockets and the database. A
+separate crate keeps it out.
 
-2. **In the Laravel app,** depend on the components crate and on `unscripted-ui`, then register
-   the provider:
+In your app's folder, run:
 
-   ```rust
-   providers.add(unscripted_ui::Ui::new());            // POSTs, and polling
-   // providers.add(unscripted_ui::Ui::new().socket()); // or one two-way socket
-   ```
+```sh
+cargo new --lib components
+```
 
-   Load the scripts in your layout, then put components on pages (see [Pages](#pages)):
+This makes `components/`, with a `Cargo.toml` and a `src/lib.rs`, like `composer init` for a
+library. Replace everything in `components/Cargo.toml` with:
 
-   ```html
-   {{ unscripted_scripts("/app.wasm") }}   {# ui.js, your wasm, and the runtime that starts it #}
-   ```
+```toml
+[package]
+name = "components"
+version = "0.1.0"
+edition = "2024"
 
-3. **Build the wasm** into the app's `public/` folder:
+[lib]
+# cdylib makes the .wasm file for the browser; rlib lets your app use the crate.
+crate-type = ["cdylib", "rlib"]
 
-   ```sh
-   rustup target add wasm32-wasip1
-   cargo build -p components --lib --release --target wasm32-wasip1
-   cp target/wasm32-wasip1/release/components.wasm app/public/app.wasm
-   ```
+[dependencies]
+unscripted-ui = { git = "https://github.com/mattsplat/unscripted-ui-rust" }
+serde = { version = "1", features = ["derive"] }
 
-   Run these from your workspace's root. The `.wasm` file is named after your crate, with `-`
-   changed to `_`. In a clone of this repo,
-   `scripts/build-wasm.sh path/to/components path/to/app/public/app.wasm` does both steps, and
-   shrinks the result with `wasm-opt` when Binaryen is installed.
+# Only for code that runs on the server (server functions and mount hooks), such as Laravel
+# itself. The browser build never sees these.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+laravel-rust = { version = "0.1", default-features = false, features = ["database-sqlite"] }
+```
 
-To pin a version, add `rev = "<commit>"` to the git dependency.
+Then open your app's own `Cargo.toml`. Add these two lines to the `[dependencies]` section it
+already has:
+
+```toml
+components = { path = "components" }
+unscripted-ui = { git = "https://github.com/mattsplat/unscripted-ui-rust" }
+```
+
+Add this section at the end of the file:
+
+```toml
+[workspace]
+members = ["components"]
+```
+
+- **`path = "components"`** uses the crate from that folder, like a Composer `path` repository.
+- **`git = "..."`** takes unscripted-ui from GitHub, like a Composer `vcs` repository. It isn't on
+  crates.io, Rust's Packagist, yet. To stay on one commit, add `rev = "<commit>"`, as you'd
+  require a fixed version.
+- **`[workspace]`** makes your app and its components one project. They share one `Cargo.lock`,
+  like `composer.lock`, and one `target/` folder for what they compile.
+
+In `components/src/lib.rs`, list your components with `unscripted_ui::start!(Counter);`. The
+[Overview](#overview) shows a complete `Counter`.
+
+### 2. Register it in your app
+
+In `src/app.rs`, add the service provider:
+
+```rust
+.with_providers(|providers| {
+    providers.add(unscripted_ui::Ui::new());            // POSTs, and polling
+    // providers.add(unscripted_ui::Ui::new().socket()); // or one two-way socket
+})
+```
+
+Load the scripts in your layout, then put components on pages (see [Pages](#pages)):
+
+```html
+{{ unscripted_scripts("/app.wasm") }}   {# ui.js, your wasm, and the runtime that starts it #}
+```
+
+### 3. Build the wasm
+
+Run these from your app's folder. Rebuild after you change your components.
+
+```sh
+rustup target add wasm32-wasip1      # once: lets Rust build for the browser
+cargo build -p components --lib --release --target wasm32-wasip1
+cp target/wasm32-wasip1/release/components.wasm public/app.wasm
+```
+
+`cargo run` builds the server side for you, so step 3 is only for the browser.
+
+In a clone of this repo, `scripts/build-wasm.sh path/to/components path/to/public/app.wasm` does
+the build and the copy. It also shrinks the file with `wasm-opt` when Binaryen is installed.
 [unscripted-laravel-rust-demo](https://github.com/mattsplat/unscripted-laravel-rust-demo) is a
 complete app built this way.
 
 ## Overview
-
-Your components live in a crate that's compiled twice:
-
-- **to WebAssembly, for the browser.** It holds each component's state, runs its actions and
-  renders its template. Clicks and typing need no request, and keep working offline.
-- **natively, for the server.** It renders the first page with the same templates, runs `mount`
-  hooks, and runs the `#[server]` functions the browser calls.
 
 As in the PHP package, [unscripted/ui-server](https://github.com/mattsplat/unscripted-ui-server), there are
 **two ways to talk to the server**:
