@@ -12,12 +12,60 @@ A Rust struct and a Jinja template, compiled to WebAssembly, with `#[server]` fu
 
 </div>
 
-> **Version 2, in progress.** Version 1 ([last commit](https://github.com/mattsplat/unscripted-ui-rust/tree/a88ebd7))
-> ran components on the server, Livewire-style, and didn't work offline. Version 2 runs them in
-> the browser, like the PHP package [unscripted/ui-server](https://github.com/mattsplat/unscripted-ui-server)
-> does: actions work with no network, and only `#[server]` functions need the server.
+## Installation
 
----
+You need Rust 1.99 or later and a [Laravel for Rust](https://laravel.com/rust) app.
+
+1. **Create a components crate** next to your app. It's built twice: to wasm for the browser, and
+   natively for the server.
+
+   ```toml
+   [lib]
+   crate-type = ["cdylib", "rlib"]
+
+   [dependencies]
+   unscripted-ui = { git = "https://github.com/mattsplat/unscripted-ui-rust" }
+   serde = { version = "1", features = ["derive"] }
+
+   # Only server functions and mount hooks use these, such as Laravel itself. The browser build never sees them.
+   [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+   laravel-rust = { version = "0.1", default-features = false, features = ["database-sqlite"] }
+   ```
+
+   List its components in `lib.rs` with `unscripted_ui::start!(Counter, Chat);`.
+
+2. **In the Laravel app,** depend on the components crate and on `unscripted-ui`, then register
+   the provider:
+
+   ```rust
+   providers.add(unscripted_ui::Ui::new());            // POSTs, and polling
+   // providers.add(unscripted_ui::Ui::new().socket()); // or one two-way socket
+   ```
+
+   Load the scripts in your layout, then put components on pages (see [Pages](#pages)):
+
+   ```html
+   {{ unscripted_scripts("/app.wasm") }}   {# ui.js, your wasm, and the runtime that starts it #}
+   ```
+
+3. **Build the wasm** into the app's `public/` folder:
+
+   ```sh
+   rustup target add wasm32-wasip1
+   cargo build -p components --lib --release --target wasm32-wasip1
+   cp target/wasm32-wasip1/release/components.wasm app/public/app.wasm
+   ```
+
+   Run these from your workspace's root. The `.wasm` file is named after your crate, with `-`
+   changed to `_`. In a clone of this repo,
+   `scripts/build-wasm.sh path/to/components path/to/app/public/app.wasm` does both steps, and
+   shrinks the result with `wasm-opt` when Binaryen is installed.
+
+To pin a version, add `rev = "<commit>"` to the git dependency.
+[unscripted-laravel-rust-demo](https://github.com/mattsplat/unscripted-laravel-rust-demo) is a
+complete app built this way.
+
+## Overview
 
 Your components live in a crate that's compiled twice:
 
@@ -26,7 +74,8 @@ Your components live in a crate that's compiled twice:
 - **natively, for the server.** It renders the first page with the same templates, runs `mount`
   hooks, and runs the `#[server]` functions the browser calls.
 
-As in the PHP package, there are **two ways to talk to the server**:
+As in the PHP package, [unscripted/ui-server](https://github.com/mattsplat/unscripted-ui-server), there are
+**two ways to talk to the server**:
 
 | | `Ui::new()` (default) | `Ui::new().socket()` |
 |---|---|---|
@@ -88,48 +137,10 @@ pub async fn save_count(count: i64) -> Result<i64, ServerError> {
 </section>
 ```
 
-- [Setting up](#setting-up-an-app) · [Components](#components) · [Server functions](#server-functions) ·
+- [Installation](#installation) · [Components](#components) · [Server functions](#server-functions) ·
   [Keeping pages up to date](#keeping-pages-up-to-date) · [Nested components](#nested-components) ·
   [Pages](#pages) · [Uploads](#uploads) · [Streaming](#streaming) · [Navigation](#navigation) ·
   [Attributes](#attributes) · [Testing](#testing) · [Limits](#limits) · [How it works](#how-it-works)
-
-## Setting up an app
-
-1. **A components crate**, built both ways:
-
-   ```toml
-   [lib]
-   crate-type = ["cdylib", "rlib"]
-
-   [dependencies]
-   unscripted-ui = { git = "https://github.com/mattsplat/unscripted-ui-rust" }
-   serde = { version = "1", features = ["derive"] }
-
-   # What only server functions and mount hooks use, such as Laravel itself: the browser build never sees it.
-   [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-   laravel-rust = { version = "0.1", default-features = false, features = ["database-sqlite"] }
-   ```
-
-   List its components in `lib.rs` with `unscripted_ui::start!(Counter, Chat);`.
-
-2. **The Laravel app** depends on the components crate and registers the provider:
-
-   ```rust
-   providers.add(unscripted_ui::Ui::new());            // POSTs, and polling
-   // providers.add(unscripted_ui::Ui::new().socket()); // or one two-way socket
-   ```
-
-   Put components on pages (see [Pages](#pages)), and load the scripts in the layout:
-
-   ```html
-   {{ unscripted_scripts("/app.wasm") }}   {# ui.js, your wasm, and the runtime that starts it #}
-   ```
-
-3. **Build the wasm** into the app's `public/` (needs `rustup target add wasm32-wasip1`):
-
-   ```sh
-   scripts/build-wasm.sh path/to/components path/to/app/public/app.wasm
-   ```
 
 ## Components
 
@@ -338,7 +349,7 @@ tabs.
 ```sh
 cd example
 ../scripts/build-wasm.sh components app/public/app.wasm
-cd app && cp .env.example .env && sed -i '' "s|^APP_KEY=|APP_KEY=base64:$(openssl rand -base64 32)|" .env
+cd app && cargo run -- key:generate   # makes .env with a new APP_KEY
 cargo run                       # POSTs and polling
 UNSCRIPTED_SOCKET=1 cargo run   # the socket
 ```
@@ -350,11 +361,10 @@ UNSCRIPTED_SOCKET=1 cargo run   # the socket
   waits its turn.
 - **`publish` and `changed` reach this server process's pages.** Several servers would need a
   shared bus, such as Redis; not yet.
-- **The wasm is about 330 KB gzipped** for the example's six components. `build-wasm.sh` shrinks
-  it with `wasm-opt` when Binaryen is installed.
+- **The wasm is about 330 KB gzipped** for the example's six components, after `wasm-opt`.
 - **The morph is simple:** it matches elements by `u-key`, `u-id` or `id`, else by position.
-- Version 1's `u-dirty` and Echo broadcasts aren't here: `u-model` sets state at once, and
-  `changed` and `publish` take Echo's place.
+- **No `u-dirty` or Echo broadcasts.** `u-model` sets state at once, and `changed` and `publish`
+  take Echo's place.
 
 ## How it works
 
