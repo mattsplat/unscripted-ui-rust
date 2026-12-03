@@ -10,6 +10,8 @@ A Rust struct and a Jinja template, compiled to WebAssembly, with `#[server]` fu
 [![Laravel for Rust 0.1](https://img.shields.io/badge/laravel--rust-0.1-ff2d20.svg?logo=laravel&logoColor=white)](https://github.com/laravel/rust-framework)
 ![Status: in progress](https://img.shields.io/badge/status-in%20progress-6b7280.svg)
 
+**[Read the docs](https://unscripted-rust.splat.codes/docs)**
+
 </div>
 
 ## Installation
